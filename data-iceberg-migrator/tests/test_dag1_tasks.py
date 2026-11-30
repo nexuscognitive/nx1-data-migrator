@@ -760,6 +760,23 @@ class TestDiscoverTablesViaSshSpark:
             'dest_bucket': 's3a://bucket',
         }, **context)
 
+    @pytest.mark.parametrize('master,expect_queue', [('yarn', True), ('local[*]', False)])
+    def test_pyspark_command_uses_shared_queue_on_yarn(
+        self, mock_ssh_hook, sample_run_id, monkeypatch, master, expect_queue
+    ):
+        _, client, _, _ = mock_ssh_hook
+        original = m.get_config
+        monkeypatch.setattr(m, 'get_config', lambda: {
+            **original(), 'edge_spark_master': master, 'yarn_queue_name': 'etl.q',
+        })
+        self._run_discovery(
+            client, [self._make_metadata_record('orders')], sample_run_id, ['orders'],
+        )
+        cmd = next(
+            c.args[0] for c in client.exec_command.call_args_list if 'pyspark --master' in c.args[0]
+        )
+        assert ('--queue etl.q' in cmd) is expect_queue
+
     def test_generated_remote_script_is_valid_python(self, mock_ssh_hook, sample_run_id):
         """The script only ever runs on the edge node, where a syntax error surfaces
         as an opaque Spark failure. Compile it here instead."""
@@ -2139,7 +2156,7 @@ class TestRunDistcpSsh:
     def test_queue_name_reaches_command(self, mock_ssh_hook, sample_discovery):
         ssh_cmd = self._run_per_partition_sized(
             mock_ssh_hook, sample_discovery,
-            config_overrides={'distcp_queue_name': 'etl_low'},
+            config_overrides={'yarn_queue_name': 'etl_low'},
         )
         assert '-Dmapreduce.job.queuename=etl_low' in ssh_cmd
 
@@ -4843,6 +4860,17 @@ class TestRecordDiscoveredTablesNullCounts:
         assert "source_count_status = 'NOT_COLLECTED'" in sql
         assert "source_count_phase = 'post_copy'" in sql
 
+    def test_disabled_counts_record_skip_phase(
+        self, mock_spark, sample_discovery, mock_iceberg_retry, monkeypatch
+    ):
+        original = m.get_config
+        monkeypatch.setattr(m, 'get_config', lambda: {**original(), 'source_count_enabled': False})
+        sql = self._record(
+            mock_spark, sample_discovery, mock_iceberg_retry, monkeypatch,
+            row_count=None, filtered_row_count=None, full_table_row_count=None,
+        )
+        assert "'skip', 'NOT_COLLECTED'" in sql
+
 
 class TestEmptySourceWithNullRowCount:
 
@@ -4907,6 +4935,18 @@ class TestCollectSourceCountsSsh:
     def test_invalid_input_passes_through(self, mock_ssh_hook, monkeypatch):
         assert self._run({}) == {}
         assert self._run(None) is None
+
+    def test_disabled_skips_counts_without_ssh(
+        self, mock_ssh_hook, sample_table_result, monkeypatch
+    ):
+        _, client, _, _ = mock_ssh_hook
+        original = m.get_config
+        monkeypatch.setattr(m, 'get_config', lambda: {**original(), 'source_count_enabled': False})
+        result = self._result(sample_table_result)
+        assert self._run(result) is result
+        client.exec_command.assert_not_called()
+        assert result['tables'][0]['row_count'] is None
+        assert 'source_count_status' not in result['tables'][0]
 
     def test_no_eligible_tables_returns_input_without_ssh(
         self, mock_ssh_hook, sample_table_result, monkeypatch
@@ -5122,7 +5162,6 @@ class TestCollectSourceCountsSsh:
         """Run the generated script against a fake Spark to check what it queries."""
         import json
         import types
-        captured = {}
 
         class _Spark:
             def __init__(self):
@@ -5154,7 +5193,7 @@ class TestCollectSourceCountsSsh:
         for full, expected in [(False, 1), (True, 2)]:
             spark.sqls.clear()
             original = m.get_config
-            monkeypatch.setattr(m, 'get_config', lambda: {
+            monkeypatch.setattr(m, 'get_config', lambda original=original, full=full: {
                 **original(),
                 'source_count_full_table': full, 'source_count_aggregate_pushdown': True,
             })
@@ -5210,30 +5249,80 @@ class TestSourceCountSparkFlags:
     def test_defaults_match_the_discovery_command(self):
         assert m._source_count_spark_flags({}) == " --master 'local[*]'"
         assert m._source_count_spark_flags(
-            {'discovery_spark_master': 'yarn', 'discovery_driver_memory': '4g'}
+            {'edge_spark_master': 'yarn', 'edge_spark_driver_memory': '4g'}
         ) == ' --master yarn --driver-memory 4g'
 
-    def test_source_count_keys_override_and_add_executor_flags(self):
+    def test_yarn_adds_executor_flags_and_shared_queue(self):
         flags = m._source_count_spark_flags({
-            'discovery_spark_master': 'local[*]', 'discovery_driver_memory': '4g',
-            'source_count_spark_master': 'yarn', 'source_count_driver_memory': '8g',
+            'edge_spark_master': 'yarn', 'edge_spark_driver_memory': '8g',
             'source_count_num_executors': '20', 'source_count_executor_cores': '4',
-            'source_count_executor_memory': '16g', 'source_count_queue': 'migration.q',
+            'source_count_executor_memory': '16g', 'yarn_queue_name': 'migration.q',
         })
         assert flags == (
             ' --master yarn --driver-memory 8g --num-executors 20 --executor-cores 4'
             ' --executor-memory 16g --queue migration.q'
         )
 
+    def test_local_master_gets_no_queue(self):
+        flags = m._source_count_spark_flags({'yarn_queue_name': 'migration.q'})
+        assert flags == " --master 'local[*]'"
+
+    def test_retired_count_master_memory_and_queue_keys_are_ignored(self):
+        assert m._source_count_spark_flags({
+            'source_count_spark_master': 'yarn', 'source_count_driver_memory': '8g',
+            'source_count_queue': 'other.q',
+        }) == " --master 'local[*]'"
+
     @pytest.mark.parametrize('key,value', [
         ('source_count_num_executors', '0'),
         ('source_count_executor_cores', 'four'),
         ('source_count_executor_memory', '16g; rm -rf /'),
-        ('source_count_queue', 'q $(id)'),
-        ('source_count_spark_master', 'yarn; id'),
+        ('edge_spark_driver_memory', '4g; id'),
+        ('edge_spark_master', 'yarn; id'),
     ])
     def test_invalid_values_are_dropped(self, key, value):
         assert m._source_count_spark_flags({key: value}) == " --master 'local[*]'"
+
+
+class TestYarnQueueFlag:
+
+    @pytest.mark.parametrize('master,queue,expected', [
+        ('yarn', 'etl.q', ' --queue etl.q'),
+        ('yarn-client', 'etl.q', ' --queue etl.q'),
+        ('YARN', 'etl.q', ' --queue etl.q'),
+        ('local[*]', 'etl.q', ''),
+        ('yarn', '', ''),
+        ('yarn', None, ''),
+    ])
+    def test_queue_only_on_yarn(self, master, queue, expected):
+        assert m._yarn_queue_flag({'yarn_queue_name': queue}, master) == expected
+
+
+class TestSourceCountEnabledConfig:
+
+    @pytest.mark.parametrize('value,legacy,expected', [
+        ('', '', True),
+        ('true', '', True),
+        ('FALSE', '', False),
+        ('off', '', False),
+        ('0', 'post_copy', False),
+        ('yes', 'skip', True),
+        ('', 'skip', False),
+        ('', ' SKIP ', False),
+        ('', 'post_copy', True),
+        ('', 'discovery', True),
+        ('maybe', '', True),
+    ])
+    def test_new_key_wins_and_legacy_skip_is_honoured(self, value, legacy, expected):
+        from migrator_utils.migrations.shared import _source_count_enabled
+        assert _source_count_enabled(value, legacy) is expected
+
+    def test_legacy_key_logs_a_deprecation_warning(self, caplog):
+        from migrator_utils.migrations.shared import _source_count_enabled
+        with caplog.at_level('WARNING'):
+            _source_count_enabled('', 'skip')
+        assert 'migration_source_counts_phase' in caplog.text
+        assert 'migration_source_count_enabled to false' in caplog.text
 
 
 class TestParseCountResults:

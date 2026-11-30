@@ -477,10 +477,24 @@ def _duration_setting(config: dict, key: str, default: str) -> str:
     return v if re.fullmatch(r"\d+(ms|s|m|h)?", v) else default
 
 
-def _discovery_master(config: dict) -> str:
-    """Spark master for discovery; local[*] unless configured (e.g. yarn)."""
-    v = str(config.get("discovery_spark_master") or "").strip()
+def _edge_spark_master(config: dict) -> str:
+    """Spark master for the edge-node pyspark jobs (discovery, source counts);
+    local[*] unless configured (e.g. yarn)."""
+    v = str(config.get("edge_spark_master") or "").strip()
     return v if re.fullmatch(r"[A-Za-z0-9_\[\]*:.,/-]+", v) else "local[*]"
+
+
+def _yarn_queue_flag(config: dict, master: str) -> str:
+    """` --queue <q>` for a pyspark job on YARN, else "".
+
+    Discovery, the source counts and DistCp share one YARN queue,
+    migration_yarn_queue_name (validated in get_config). A local master runs
+    on the edge node and never reaches YARN, so it gets no flag.
+    """
+    queue = str(config.get("yarn_queue_name") or "").strip()
+    if not queue or not master.lower().startswith("yarn"):
+        return ""
+    return f" --queue {shlex.quote(queue)}"
 
 
 _SPARK_MEMORY_RE = r"\d+[kmgtKMGT]?[bB]?"
@@ -492,20 +506,16 @@ _COUNT_RESULT_MARKER = "===COUNT_RESULT==="
 def _source_count_spark_flags(config: dict) -> str:
     """pyspark flags for the post-copy source count job.
 
-    Master and driver memory fall back to the discovery settings; executor and
-    queue flags are emitted only when set. With no source_count_* key set this
-    is the same command discovery-era counts ran. An invalid value is dropped
-    with a warning rather than reaching the remote shell.
+    Master, driver memory and queue are the settings every edge job shares;
+    executor flags are emitted only when set. With no source_count_* key set
+    this is the same command discovery runs. An invalid value is dropped with
+    a warning rather than reaching the remote shell.
     """
-    master = str(config.get("source_count_spark_master") or "").strip()
-    if not re.fullmatch(r"[A-Za-z0-9_\[\]*:.,/-]+", master):
-        master = _discovery_master(config)
+    master = _edge_spark_master(config)
     flags = [f"--master {shlex.quote(master)}"]
 
-    def _add(flag: str, key: str, pattern: str, fallback_key: str | None = None) -> None:
+    def _add(flag: str, key: str, pattern: str) -> None:
         value = str(config.get(key) or "").strip()
-        if not value and fallback_key:
-            key, value = fallback_key, str(config.get(fallback_key) or "").strip()
         if not value:
             return
         if not re.fullmatch(pattern, value):
@@ -513,12 +523,11 @@ def _source_count_spark_flags(config: dict) -> str:
             return
         flags.append(f"{flag} {shlex.quote(value)}")
 
-    _add("--driver-memory", "source_count_driver_memory", _SPARK_MEMORY_RE, "discovery_driver_memory")
+    _add("--driver-memory", "edge_spark_driver_memory", _SPARK_MEMORY_RE)
     _add("--num-executors", "source_count_num_executors", r"[1-9]\d*")
     _add("--executor-cores", "source_count_executor_cores", r"[1-9]\d*")
     _add("--executor-memory", "source_count_executor_memory", _SPARK_MEMORY_RE)
-    _add("--queue", "source_count_queue", r"[A-Za-z0-9_.-]+")
-    return " " + " ".join(flags)
+    return " " + " ".join(flags) + _yarn_queue_flag(config, master)
 
 
 def _parse_count_results(text: str, marker: str | None = None) -> list[dict]:
@@ -2246,15 +2255,17 @@ spark.stop()
         sftp.close()
 
         # local[*] runs executors inside the driver JVM, so --driver-memory is the only heap knob.
-        _drv_mem = str(config.get("discovery_driver_memory") or "").strip()
+        _drv_mem = str(config.get("edge_spark_driver_memory") or "").strip()
         _drv_flag = f" --driver-memory {shlex.quote(_drv_mem)}" if _drv_mem else ""
 
-        _master = shlex.quote(_discovery_master(config))
+        _raw_master = _edge_spark_master(config)
+        _master = shlex.quote(_raw_master)
+        _queue_flag = _yarn_queue_flag(config, _raw_master)
 
         # Use pyspark < script.py instead of spark-submit
         cmd = f"""
 cd {temp_dir}
-pyspark --master {_master}{_drv_flag} < {script_path} 2>&1 | tee discovery_{run_id}_{src_db}_{dest_db}_{dest_bucket_slug}.log
+pyspark --master {_master}{_drv_flag}{_queue_flag} < {script_path} 2>&1 | tee discovery_{run_id}_{src_db}_{dest_db}_{dest_bucket_slug}.log
 """
         _, stdout, stderr = client.exec_command(
             _login_shell(cmd, config.get("cluster_type", "MapR")),
@@ -2502,7 +2513,7 @@ def record_discovered_tables(discovery: dict, spark, **context) -> dict:
         full_table_row_count = (
             "NULL" if full_table_row_count is None else full_table_row_count
         )
-        count_phase_sql = "post_copy"
+        count_phase_sql = "post_copy" if config.get("source_count_enabled", True) else "skip"
         count_status_sql = "COLLECTED" if counts_present else "NOT_COLLECTED"
         full_table_partition_count = t.get(
             "full_table_partition_count", t.get("partition_count", 0)
@@ -4575,8 +4586,12 @@ def update_table_create_status(table_result: dict, spark) -> dict:
 def collect_source_counts_ssh(table_result: dict, cluster_setup: dict, **context) -> dict:
     """Run the source row counts that discovery skipped, after copy and table creation.
 
-    One pyspark job per batch on the edge node (``source_count_*`` settings pick
-    the master, executors and queue). Inside it, tables run largest first on a
+    Off when migration_source_count_enabled is false: every table keeps no
+    source count and validation reports its row count as not checked.
+
+    One pyspark job per batch on the edge node, with the shared edge Spark
+    master, driver memory and YARN queue and the ``source_count_*`` executor
+    settings. Inside it, tables run largest first on a
     thread pool, and each result is appended to a results file on the edge as
     soon as that table finishes. A retry of this task instance reads that file
     and only counts what is still missing; a result is reused only while the
@@ -4593,6 +4608,12 @@ def collect_source_counts_ssh(table_result: dict, cluster_setup: dict, **context
             elif _env_val:
                 config[_key_name] = _env_val
     if not isinstance(table_result, dict) or "tables" not in table_result:
+        return table_result
+    if not config.get("source_count_enabled", True):
+        logger.info(
+            "[SourceCounts] Skipped: migration_source_count_enabled is false, "
+            "so row counts will be reported as not checked."
+        )
         return table_result
 
     def _key(item: dict) -> tuple:

@@ -134,6 +134,37 @@ _RETIRED_DISTCP_KEYS = {
     },
 }
 
+_TRUE_VALUES = ('1', 'true', 'yes', 'y', 'on')
+_FALSE_VALUES = ('0', 'false', 'no', 'n', 'off')
+
+
+def _source_count_enabled(value, legacy_phase) -> bool:
+    """Whether the post-copy source counts run (migration_source_count_enabled).
+
+    Defaults to on. migration_source_counts_phase is the key this one replaced:
+    it is read only while the new key is unset, so a tenant that turned counts
+    off with phase=skip keeps them off instead of silently counting again.
+    """
+    value = str(value or '').strip().lower()
+    if value in _TRUE_VALUES:
+        return True
+    if value in _FALSE_VALUES:
+        return False
+    if value:
+        logger.warning(
+            f"[Config] migration_source_count_enabled={value!r} is not a boolean; "
+            f"source counts stay on."
+        )
+        return True
+    legacy = str(legacy_phase or '').strip().lower()
+    if legacy:
+        logger.warning(
+            f"[Config] migration_source_counts_phase={legacy!r} is deprecated; "
+            f"set migration_source_count_enabled to "
+            f"{'false' if legacy == 'skip' else 'true'} and remove it."
+        )
+    return legacy != 'skip'
+
 __all__ = [
     "PORTAL_TRIGGER",
     "PORTAL_OWNED_KEYS",
@@ -717,6 +748,36 @@ def get_config() -> dict:
                 f"{_reason}. Remove it to silence this."
             )
 
+    def _renamed_var(new_key: str, new_env: str, old_key: str, old_env: str, default: str = '') -> str:
+        """A setting renamed to a name shared by several jobs.
+
+        The new name wins. The old one is still read while the new one is unset,
+        with a warning, so a deployment that already set it keeps its value.
+        """
+        value = str(_var(new_key, new_env, '') or '').strip()
+        if value:
+            return value
+        legacy = str(_var(old_key, old_env, '') or '').strip()
+        if legacy:
+            logger.warning(
+                f"[Config] {old_key} is deprecated: set {new_key} instead, "
+                f"which applies to every job that uses it."
+            )
+            return legacy
+        return default
+
+    # The portal stores the queue under its own name, nx1_migration_distcp_queue_name
+    # (a PORTAL_OWNED_KEYS entry), so a portal run reads only that. The shared
+    # name is for hand-launched runs; reading it for a portal run would let a
+    # plain Variable set by hand reach it.
+    if _portal_run:
+        _yarn_queue = str(_var('migration_distcp_queue_name', 'MIGRATION_DISTCP_QUEUE_NAME', '') or '').strip()
+    else:
+        _yarn_queue = _renamed_var(
+            'migration_yarn_queue_name', 'MIGRATION_YARN_QUEUE_NAME',
+            'migration_distcp_queue_name', 'MIGRATION_DISTCP_QUEUE_NAME',
+        )
+
     dag_owner = _var('migration_dag_owner', 'MIGRATION_DAG_OWNER', '') \
                 or _dag_run_conf.get('dag_owner', '') \
                 or _dag_run_conf.get('spark_user', '') \
@@ -765,23 +826,33 @@ def get_config() -> dict:
         'distcp_map_memory_mb': _var('migration_distcp_map_memory_mb', 'MIGRATION_DISTCP_MAP_MEMORY_MB', ''),
         'distcp_map_java_opts': _var('migration_distcp_map_java_opts', 'MIGRATION_DISTCP_MAP_JAVA_OPTS', ''),
         'distcp_client_java_opts': _var('migration_distcp_client_java_opts', 'MIGRATION_DISTCP_CLIENT_JAVA_OPTS', ''),
-        'discovery_driver_memory': _var('migration_discovery_driver_memory', 'MIGRATION_DISCOVERY_DRIVER_MEMORY', ''),
-        'discovery_spark_master': _var('migration_discovery_spark_master', 'MIGRATION_DISCOVERY_SPARK_MASTER', 'local[*]'),
+        # One Spark master and driver memory for every pyspark job run on the edge
+        # node (discovery and the source counts).
+        'edge_spark_master': _renamed_var(
+            'migration_edge_spark_master', 'MIGRATION_EDGE_SPARK_MASTER',
+            'migration_discovery_spark_master', 'MIGRATION_DISCOVERY_SPARK_MASTER', 'local[*]',
+        ),
+        'edge_spark_driver_memory': _renamed_var(
+            'migration_edge_spark_driver_memory', 'MIGRATION_EDGE_SPARK_DRIVER_MEMORY',
+            'migration_discovery_driver_memory', 'MIGRATION_DISCOVERY_DRIVER_MEMORY',
+        ),
         'discovery_per_table_parallelism': _var(
             'migration_discovery_per_table_parallelism',
             'MIGRATION_DISCOVERY_PER_TABLE_PARALLELISM',
             '8',
         ),
-        # Source row counts always run after the copy, in collect_source_counts_ssh;
-        # discovery never counts. Every Spark setting here is empty by default and
-        # then falls back to the matching discovery_* setting or is left off the
-        # command.
-        'source_count_spark_master': _var('migration_source_count_spark_master', 'MIGRATION_SOURCE_COUNT_SPARK_MASTER', ''),
-        'source_count_driver_memory': _var('migration_source_count_driver_memory', 'MIGRATION_SOURCE_COUNT_DRIVER_MEMORY', ''),
+        # Source row counts run after the copy, in collect_source_counts_ssh;
+        # discovery never counts. The count job uses edge_spark_master,
+        # edge_spark_driver_memory and yarn_queue_name like every other job; the
+        # executor settings below are its own and are left off the command when
+        # empty.
+        'source_count_enabled': _source_count_enabled(
+            _var('migration_source_count_enabled', 'MIGRATION_SOURCE_COUNT_ENABLED', ''),
+            _var('migration_source_counts_phase', 'MIGRATION_SOURCE_COUNTS_PHASE', ''),
+        ),
         'source_count_num_executors': _var('migration_source_count_num_executors', 'MIGRATION_SOURCE_COUNT_NUM_EXECUTORS', ''),
         'source_count_executor_cores': _var('migration_source_count_executor_cores', 'MIGRATION_SOURCE_COUNT_EXECUTOR_CORES', ''),
         'source_count_executor_memory': _var('migration_source_count_executor_memory', 'MIGRATION_SOURCE_COUNT_EXECUTOR_MEMORY', ''),
-        'source_count_queue': _var('migration_source_count_queue', 'MIGRATION_SOURCE_COUNT_QUEUE', ''),
         'source_count_timeout_seconds': _var('migration_source_count_timeout_seconds', 'MIGRATION_SOURCE_COUNT_TIMEOUT_SECONDS', '3600'),
         # Parquet/ORC COUNT(*) from file footers instead of a row scan. Off until
         # a sample run shows the footer counts equal a full scan.
@@ -799,8 +870,8 @@ def get_config() -> dict:
         'metastore_socket_timeout': _var('migration_metastore_socket_timeout', 'MIGRATION_METASTORE_SOCKET_TIMEOUT', '600s'),
         'metastore_failure_retries': _var('migration_metastore_failure_retries', 'MIGRATION_METASTORE_FAILURE_RETRIES', '5'),
         'distcp_extra_hadoop_opts': _var('migration_distcp_extra_hadoop_opts', 'MIGRATION_DISTCP_EXTRA_HADOOP_OPTS', ''),
-        'distcp_queue_name': _queue_name(
-            str(_var('migration_distcp_queue_name', 'MIGRATION_DISTCP_QUEUE_NAME', '') or '').strip()),
+        # One YARN queue for DistCp, discovery and the source counts.
+        'yarn_queue_name': _queue_name(_yarn_queue),
         'distcp_skip_crc': (
             str(_var('migration_distcp_skip_crc', 'MIGRATION_DISTCP_SKIP_CRC', 'true') or '').strip().lower() or 'true'
         ) in ('1', 'true', 'yes', 'y', 'on'),
@@ -1250,7 +1321,8 @@ _QUEUE_NAME = re.compile(r'[A-Za-z0-9_.-]{1,255}')
 def _queue_name(queue: str) -> str:
     if queue and not _QUEUE_NAME.fullmatch(queue):
         raise ValueError(
-            "migration_distcp_queue_name must be a YARN queue name: letters, digits, "
+            "The YARN queue (migration_yarn_queue_name, or the portal's "
+            "migration_distcp_queue_name) must be a YARN queue name: letters, digits, "
             f"dots, dashes and underscores, at most 255 characters (got {queue[:40]!r})."
         )
     return queue
@@ -1568,7 +1640,7 @@ def distcp_jvm_opts(config: dict) -> str:
     if map_java_opts:
         opts += f" -Dmapreduce.map.java.opts={shlex.quote(map_java_opts)}"
 
-    queue = str(config.get('distcp_queue_name') or '').strip()
+    queue = str(config.get('yarn_queue_name') or '').strip()
     if queue:
         opts += f" -Dmapreduce.job.queuename={shlex.quote(queue)}"
 
