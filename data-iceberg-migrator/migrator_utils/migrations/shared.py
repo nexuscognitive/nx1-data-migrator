@@ -835,6 +835,7 @@ def get_config() -> dict:
         'edge_spark_driver_memory': _renamed_var(
             'migration_edge_spark_driver_memory', 'MIGRATION_EDGE_SPARK_DRIVER_MEMORY',
             'migration_discovery_driver_memory', 'MIGRATION_DISCOVERY_DRIVER_MEMORY',
+            '8g',
         ),
         'discovery_per_table_parallelism': _var(
             'migration_discovery_per_table_parallelism',

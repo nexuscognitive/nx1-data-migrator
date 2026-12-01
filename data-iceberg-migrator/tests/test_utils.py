@@ -349,7 +349,7 @@ class TestVarPrecedence:
     @pytest.mark.parametrize('new_key,old_key,cfg_key,default', [
         ('migration_edge_spark_master', 'migration_discovery_spark_master', 'edge_spark_master', 'local[*]'),
         ('migration_edge_spark_driver_memory', 'migration_discovery_driver_memory',
-         'edge_spark_driver_memory', ''),
+         'edge_spark_driver_memory', '8g'),
     ])
     def test_edge_spark_settings_replace_the_discovery_names(self, new_key, old_key, cfg_key, default):
         with self._context(triggered_by=None), self._variables({}):
