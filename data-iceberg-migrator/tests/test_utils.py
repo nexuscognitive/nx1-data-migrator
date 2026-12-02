@@ -317,7 +317,49 @@ class TestVarPrecedence:
     def test_queue_name_accepts_yarn_names(self, queue):
         with self._context(triggered_by=None), \
                 self._variables({'migration_distcp_queue_name': f'  {queue} '}):
-            assert m.get_config()['distcp_queue_name'] == queue
+            assert m.get_config()['yarn_queue_name'] == queue
+
+    def test_shared_queue_name_wins_over_the_distcp_name(self):
+        with self._context(triggered_by=None), self._variables({
+            'migration_yarn_queue_name': 'shared.q', 'migration_distcp_queue_name': 'old.q',
+        }), patch.object(m.logger, 'warning') as warn:
+            assert m.get_config()['yarn_queue_name'] == 'shared.q'
+        assert not any('deprecated' in str(c) for c in warn.call_args_list)
+
+    def test_distcp_queue_name_still_applies_with_a_warning(self):
+        with self._context(triggered_by=None), \
+                self._variables({'migration_distcp_queue_name': 'old.q'}), \
+                patch.object(m.logger, 'warning') as warn:
+            assert m.get_config()['yarn_queue_name'] == 'old.q'
+        assert any('migration_yarn_queue_name' in str(c) for c in warn.call_args_list)
+
+    def test_portal_run_reads_only_the_portal_queue(self):
+        ctx, vars_ = self._portal({
+            'nx1_migration_distcp_queue_name': 'portal.q',
+            'migration_yarn_queue_name': 'hand.q',
+        })
+        with ctx, vars_:
+            assert m.get_config()['yarn_queue_name'] == 'portal.q'
+
+    def test_portal_run_without_a_portal_queue_ignores_the_hand_set_one(self):
+        ctx, vars_ = self._portal({'migration_yarn_queue_name': 'hand.q'})
+        with ctx, vars_:
+            assert m.get_config()['yarn_queue_name'] == ''
+
+    @pytest.mark.parametrize('new_key,old_key,cfg_key,default', [
+        ('migration_edge_spark_master', 'migration_discovery_spark_master', 'edge_spark_master', 'local[*]'),
+        ('migration_edge_spark_driver_memory', 'migration_discovery_driver_memory',
+         'edge_spark_driver_memory', '8g'),
+    ])
+    def test_edge_spark_settings_replace_the_discovery_names(self, new_key, old_key, cfg_key, default):
+        with self._context(triggered_by=None), self._variables({}):
+            assert m.get_config()[cfg_key] == default
+        with self._context(triggered_by=None), self._variables({new_key: 'yarn', old_key: 'old'}):
+            assert m.get_config()[cfg_key] == 'yarn'
+        with self._context(triggered_by=None), self._variables({old_key: 'old'}), \
+                patch.object(m.logger, 'warning') as warn:
+            assert m.get_config()[cfg_key] == 'old'
+        assert any(new_key in str(c) for c in warn.call_args_list)
 
     def test_retired_auto_sizing_key_warns(self):
         with self._context(triggered_by=None), \
@@ -487,11 +529,11 @@ class TestDistcpSkipCrcAndQueue:
             assert m.get_config()['distcp_skip_crc'] is True
 
     def test_queue_defaults_empty(self):
-        assert m.get_config()['distcp_queue_name'] == ''
+        assert m.get_config()['yarn_queue_name'] == ''
 
     def test_queue_is_stripped(self):
         with _only('migration_distcp_queue_name', '  etl  '):
-            assert m.get_config()['distcp_queue_name'] == 'etl'
+            assert m.get_config()['yarn_queue_name'] == 'etl'
 
 
 class TestDistcpStrategy:
