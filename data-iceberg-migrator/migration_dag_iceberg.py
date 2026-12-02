@@ -97,6 +97,7 @@ REASON_LABELS = {
     'MANAGED_TEXT_INPLACE_UNSUPPORTED': 'Managed text table (in-place copy unsupported)',
     'INPLACE_CTAS_VERIFY_FAILED': 'In-place copy failed verification',
     'INPLACE_CTAS_BACKUP_CONFLICT': 'Backup table name already in use',
+    'INPLACE_STALE_BACKUP': 'Stale backup table from a previous run blocks system.migrate',
     'INPLACE_CTAS_SWAP_INCOMPLETE': 'Previous in-place copy left the table unregistered',
     'FORMAT_UNDETECTED_INPLACE': 'Storage format could not be determined',
     'UNSUPPORTED_SOURCE_FORMAT': 'Unsupported source file format',
@@ -1260,6 +1261,19 @@ def migrate_tables_to_iceberg(discovery: dict, dag_run_id: str, spark, **context
                     f"in-place migration is only safe for Parquet/ORC/Avro V1 Hive tables. Check the table "
                     f"definition, or set inplace_migration=F to migrate it via CTAS."
                 )
+            elif source_format in ('PARQUET', 'ORC', 'AVRO') and not _is_iceberg_table(spark, src_db, tbl):
+                stale_backup = next(
+                    (f"{tbl}{sfx}" for sfx in ICEBERG_BACKUP_SUFFIXES if _table_exists(spark, src_db, f"{tbl}{sfx}")),
+                    None,
+                )
+                if stale_backup:
+                    inplace_block = (
+                        'INPLACE_STALE_BACKUP',
+                        f"{src_db}.{stale_backup} already exists from a previous run, and system.migrate "
+                        f"cannot rename the source {src_db}.{tbl} onto that name. After confirming the "
+                        f"backup is not needed for rollback, run: iceberg_cleanup.py --apply "
+                        f"--drop-backups --tables {src_db}.{tbl} and re-run."
+                    )
             if inplace_block:
                 _record_not_migrated(
                     tbl, inplace_block[0], inplace_block[1],
