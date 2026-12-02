@@ -24,7 +24,7 @@ copy's `env.<dag>_<suffix>`) → built-in default**. Runs started from the NX1 p
 
 ## 2. The queue budget
 
-A budget is three numbers for the YARN queue migrations run in (`migration_distcp_queue_name`,
+A budget is three numbers for the YARN queue migrations run in (`migration_yarn_queue_name`,
 optional; empty means the user's default queue):
 
 | Variable | Meaning |
@@ -173,7 +173,7 @@ tune in response to it.
 ## 7. Choosing settings
 
 1. **Get a queue for migrations** from the cluster's admins if you can, sized for the copy load.
-   DistCp is submitted to it with `migration_distcp_queue_name`. NX1 never creates or changes a
+   DistCp (and discovery and source counts on YARN) is submitted to it with `migration_yarn_queue_name`. NX1 never creates or changes a
    queue.
 2. **Set a budget that fits it:** total mappers within the queue's containers (minus one
    ApplicationMaster per concurrent job), total bandwidth within what the link and source cluster
@@ -213,7 +213,7 @@ Defaults apply when neither the Airflow Variable nor the env var is set.
 Lower-level DistCp settings (strategy, map memory, JVM options, `-delete` behaviour, checkpoint
 location) are listed in [MIGRATION_AIRFLOW_VARIABLES.md](MIGRATION_AIRFLOW_VARIABLES.md#6-distcp-copy-behavior).
 
-`migration_distcp_queue_name` (YARN queue, default unset) and `migration_distcp_skip_crc` (`-skipcrccheck`, default `true`) are also tuned there.
+`migration_yarn_queue_name` (YARN queue shared by all migration jobs, default unset) and `migration_distcp_skip_crc` (`-skipcrccheck`, default `true`) are also tuned there.
 
 ---
 
