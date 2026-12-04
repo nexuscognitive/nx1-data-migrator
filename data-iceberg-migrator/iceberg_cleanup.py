@@ -124,11 +124,9 @@ def _backup_is_safe_to_drop(spark, backup_name: str) -> bool:
         val = (r.data_type or "").strip()
         if col == "type":
             table_type = val.upper()
-        elif col.startswith("table properties") and re.search(
+        elif (col.startswith("table properties") and re.search(
             r"external\.table\.purge\s*=\s*true", val, re.IGNORECASE
-        ):
-            purge = True
-        elif col == "external.table.purge" and val.lower() == "true":
+        )) or (col == "external.table.purge" and val.lower() == "true"):
             purge = True
     return table_type == "EXTERNAL" and not purge
 
