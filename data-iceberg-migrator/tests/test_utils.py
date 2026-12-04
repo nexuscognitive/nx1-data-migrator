@@ -388,10 +388,19 @@ class TestVarPrecedence:
                   'migration_distcp_concurrent_jobs': '3'}
         numeric = {'migration_distcp_default_mappers': '914', 'migration_distcp_default_bandwidth': '915',
                    'migration_distcp_call_timeout_max_seconds': '21601',
-                   'migration_distcp_max_tables_per_batch': '916',
-                   # Only its three choices are kept; anything else reads as the default.
-                   'migration_source_counts_phase': 'post_copy'}
+                   'migration_distcp_max_tables_per_batch': '916'}
+        # Keys get_config converts rather than copies: (seed, config field, expected).
+        # migration_source_counts_phase is the legacy fallback for
+        # source_count_enabled; only 'skip' changes the result.
+        converted = {'migration_source_counts_phase': ('skip', 'source_count_enabled', False)}
         for key in sorted(m.PORTAL_OWNED_KEYS):
+            if key in converted:
+                seed, field, expected = converted[key]
+                ctx, vars_ = self._portal({f'nx1_{key}': seed})
+                with ctx, vars_:
+                    assert m.get_config()[field] == expected, \
+                        f'in PORTAL_OWNED_KEYS but never read by get_config: {key}'
+                continue
             value = budget.get(key) or numeric.get(key) or f'value_of_{key}'
             seeded = {f'nx1_{k}': v for k, v in budget.items()} if key in budget else {}
             seeded[f'nx1_{key}'] = value
@@ -414,9 +423,13 @@ class TestPerformanceTuningKeysArePortalOwned:
         'migration_distcp_map_java_opts': ('distcp_map_java_opts', '-Xmx3276m'),
         'migration_distcp_client_java_opts': ('distcp_client_java_opts', '-Xmx6g'),
         'migration_discovery_per_table_parallelism': ('discovery_per_table_parallelism', '16'),
-        'migration_discovery_driver_memory': ('discovery_driver_memory', '4g'),
-        'migration_source_counts_phase': ('source_counts_phase', 'post_copy'),
+        # Legacy names the page still writes; get_config reads them as fallbacks
+        # for the renamed edge_spark_driver_memory and source_count_enabled.
+        'migration_discovery_driver_memory': ('edge_spark_driver_memory', '4g'),
+        'migration_source_counts_phase': ('source_count_enabled', 'skip'),
     }
+    # How a page value reads back from get_config, where it is converted.
+    READ_AS = {'migration_source_counts_phase': 'False'}
 
     def test_page_keys_are_owned(self):
         assert set(self.PAGE_KEYS) <= m.PORTAL_OWNED_KEYS
@@ -432,13 +445,13 @@ class TestPerformanceTuningKeysArePortalOwned:
                 assert m.get_config()[field] == defaults[field], key
             with TestVarPrecedence._context(triggered_by=m.PORTAL_TRIGGER), \
                     TestVarPrecedence._variables({f'nx1_{key}': value}):
-                assert str(m.get_config()[field]) == value, key
+                assert str(m.get_config()[field]) == self.READ_AS.get(key, value), key
 
     def test_manual_run_ignores_the_nx1_value(self):
         for key, (field, value) in self.PAGE_KEYS.items():
             with TestVarPrecedence._context(triggered_by=None), \
                     TestVarPrecedence._variables({key: value, f'nx1_{key}': 'ignored'}):
-                assert str(m.get_config()[field]) == value, key
+                assert str(m.get_config()[field]) == self.READ_AS.get(key, value), key
 
 
 class TestServiceAccountAlias:
