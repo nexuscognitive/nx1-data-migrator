@@ -390,20 +390,25 @@ class TestVarPrecedence:
         numeric = {'migration_distcp_default_mappers': '914', 'migration_distcp_default_bandwidth': '915',
                    'migration_distcp_call_timeout_max_seconds': '21601',
                    'migration_distcp_max_tables_per_batch': '916'}
-        # Read into a bool whose default is True, so only False shows it was read.
-        boolean = {'migration_source_count_enabled': 'source_count_enabled'}
+        # Keys get_config converts rather than copies: (seed, config field, expected).
+        # source_count_enabled defaults to True, so only False shows the key was read.
+        converted = {'migration_source_count_enabled': ('false', 'source_count_enabled', False)}
         for key in sorted(m.PORTAL_OWNED_KEYS):
-            value = budget.get(key) or numeric.get(key) or ('false' if key in boolean else f'value_of_{key}')
+            if key in converted:
+                seed, field, expected = converted[key]
+                ctx, vars_ = self._portal({f'nx1_{key}': seed})
+                with ctx, vars_:
+                    assert m.get_config()[field] == expected, \
+                        f'in PORTAL_OWNED_KEYS but never read by get_config: {key}'
+                continue
+            value = budget.get(key) or numeric.get(key) or f'value_of_{key}'
             seeded = {f'nx1_{k}': v for k, v in budget.items()} if key in budget else {}
             seeded[f'nx1_{key}'] = value
             ctx, vars_ = self._portal(seeded)
             with ctx, vars_:
                 cfg = m.get_config()
-            if key in boolean:
-                read = cfg[boolean[key]] is False
-            else:
-                read = value in {str(v) for v in cfg.values()}
-            assert read, f'in PORTAL_OWNED_KEYS but never read by get_config: {key}'
+            assert value in {str(v) for v in cfg.values()}, \
+                f'in PORTAL_OWNED_KEYS but never read by get_config: {key}'
 
 
 class TestPerformanceTuningKeysArePortalOwned:
@@ -419,8 +424,10 @@ class TestPerformanceTuningKeysArePortalOwned:
         'migration_distcp_client_java_opts': ('distcp_client_java_opts', '-Xmx6g'),
         'migration_discovery_per_table_parallelism': ('discovery_per_table_parallelism', '16'),
         'migration_edge_spark_driver_memory': ('edge_spark_driver_memory', '4g'),
-        'migration_source_count_enabled': ('source_count_enabled', 'False'),
+        'migration_source_count_enabled': ('source_count_enabled', 'false'),
     }
+    # How a page value reads back from get_config, where it is converted.
+    READ_AS = {'migration_source_count_enabled': 'False'}
 
     def test_page_keys_are_owned(self):
         assert set(self.PAGE_KEYS) <= m.PORTAL_OWNED_KEYS
@@ -436,14 +443,14 @@ class TestPerformanceTuningKeysArePortalOwned:
                 assert m.get_config()[field] == defaults[field], key
             with TestVarPrecedence._context(triggered_by=m.PORTAL_TRIGGER), \
                     TestVarPrecedence._variables({f'nx1_{key}': value}):
-                assert str(m.get_config()[field]) == value, key
+                assert str(m.get_config()[field]) == self.READ_AS.get(key, value), key
 
     @pytest.mark.parametrize('legacy_key,value,field', [
         ('migration_discovery_driver_memory', '2g', 'edge_spark_driver_memory'),
         ('migration_source_counts_phase', 'skip', 'source_count_enabled'),
     ])
     def test_portal_run_ignores_the_legacy_plain_name(self, legacy_key, value, field):
-        """The names #150 replaced are not owned, so a portal run must not fall back to them."""
+        """The pre-rename names are not owned, so a portal run must not fall back to them."""
         with TestVarPrecedence._context(triggered_by=m.PORTAL_TRIGGER), \
                 TestVarPrecedence._variables({}):
             default = m.get_config()[field]
@@ -456,7 +463,7 @@ class TestPerformanceTuningKeysArePortalOwned:
         for key, (field, value) in self.PAGE_KEYS.items():
             with TestVarPrecedence._context(triggered_by=None), \
                     TestVarPrecedence._variables({key: value, f'nx1_{key}': 'ignored'}):
-                assert str(m.get_config()[field]) == value, key
+                assert str(m.get_config()[field]) == self.READ_AS.get(key, value), key
 
 
 class TestServiceAccountAlias:
