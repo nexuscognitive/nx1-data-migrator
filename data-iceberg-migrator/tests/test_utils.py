@@ -6,6 +6,7 @@ Tests for shared utility functions:
 """
 
 import json
+import os
 import re
 import subprocess
 import time
@@ -388,18 +389,21 @@ class TestVarPrecedence:
                   'migration_distcp_concurrent_jobs': '3'}
         numeric = {'migration_distcp_default_mappers': '914', 'migration_distcp_default_bandwidth': '915',
                    'migration_distcp_call_timeout_max_seconds': '21601',
-                   'migration_distcp_max_tables_per_batch': '916',
-                   # Only its three choices are kept; anything else reads as the default.
-                   'migration_source_counts_phase': 'post_copy'}
+                   'migration_distcp_max_tables_per_batch': '916'}
+        # Read into a bool whose default is True, so only False shows it was read.
+        boolean = {'migration_source_count_enabled': 'source_count_enabled'}
         for key in sorted(m.PORTAL_OWNED_KEYS):
-            value = budget.get(key) or numeric.get(key) or f'value_of_{key}'
+            value = budget.get(key) or numeric.get(key) or ('false' if key in boolean else f'value_of_{key}')
             seeded = {f'nx1_{k}': v for k, v in budget.items()} if key in budget else {}
             seeded[f'nx1_{key}'] = value
             ctx, vars_ = self._portal(seeded)
             with ctx, vars_:
                 cfg = m.get_config()
-            assert value in {str(v) for v in cfg.values()}, \
-                f'in PORTAL_OWNED_KEYS but never read by get_config: {key}'
+            if key in boolean:
+                read = cfg[boolean[key]] is False
+            else:
+                read = value in {str(v) for v in cfg.values()}
+            assert read, f'in PORTAL_OWNED_KEYS but never read by get_config: {key}'
 
 
 class TestPerformanceTuningKeysArePortalOwned:
@@ -414,8 +418,8 @@ class TestPerformanceTuningKeysArePortalOwned:
         'migration_distcp_map_java_opts': ('distcp_map_java_opts', '-Xmx3276m'),
         'migration_distcp_client_java_opts': ('distcp_client_java_opts', '-Xmx6g'),
         'migration_discovery_per_table_parallelism': ('discovery_per_table_parallelism', '16'),
-        'migration_discovery_driver_memory': ('discovery_driver_memory', '4g'),
-        'migration_source_counts_phase': ('source_counts_phase', 'post_copy'),
+        'migration_edge_spark_driver_memory': ('edge_spark_driver_memory', '4g'),
+        'migration_source_count_enabled': ('source_count_enabled', 'False'),
     }
 
     def test_page_keys_are_owned(self):
@@ -433,6 +437,20 @@ class TestPerformanceTuningKeysArePortalOwned:
             with TestVarPrecedence._context(triggered_by=m.PORTAL_TRIGGER), \
                     TestVarPrecedence._variables({f'nx1_{key}': value}):
                 assert str(m.get_config()[field]) == value, key
+
+    @pytest.mark.parametrize('legacy_key,value,field', [
+        ('migration_discovery_driver_memory', '2g', 'edge_spark_driver_memory'),
+        ('migration_source_counts_phase', 'skip', 'source_count_enabled'),
+    ])
+    def test_portal_run_ignores_the_legacy_plain_name(self, legacy_key, value, field):
+        """The names #150 replaced are not owned, so a portal run must not fall back to them."""
+        with TestVarPrecedence._context(triggered_by=m.PORTAL_TRIGGER), \
+                TestVarPrecedence._variables({}):
+            default = m.get_config()[field]
+        with TestVarPrecedence._context(triggered_by=m.PORTAL_TRIGGER), \
+                TestVarPrecedence._variables({legacy_key: value}), \
+                patch.dict(os.environ, {legacy_key.upper(): value}):
+            assert m.get_config()[field] == default
 
     def test_manual_run_ignores_the_nx1_value(self):
         for key, (field, value) in self.PAGE_KEYS.items():

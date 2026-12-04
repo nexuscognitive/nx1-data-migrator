@@ -82,12 +82,12 @@ PORTAL_OWNED_KEYS = frozenset({
     'migration_distcp_queue_name',
     'migration_distcp_total_bandwidth_mbps',
     'migration_distcp_total_mappers',
-    'migration_discovery_driver_memory',
     'migration_discovery_per_table_parallelism',
+    'migration_edge_spark_driver_memory',
     'migration_email_recipients',
     'migration_report_location',
     'migration_smtp_conn_id',
-    'migration_source_counts_phase',
+    'migration_source_count_enabled',
     'migration_spark_conn_id',
     'migration_tracking_database',
     'migration_tracking_location',
@@ -841,7 +841,12 @@ def get_config() -> dict:
             'migration_edge_spark_master', 'MIGRATION_EDGE_SPARK_MASTER',
             'migration_discovery_spark_master', 'MIGRATION_DISCOVERY_SPARK_MASTER', 'local[*]',
         ),
-        'edge_spark_driver_memory': _renamed_var(
+        # A portal run never falls back to the pre-rename names: they are not
+        # portal-owned, so a plain value set by hand would reach it.
+        'edge_spark_driver_memory': (
+            str(_var('migration_edge_spark_driver_memory', 'MIGRATION_EDGE_SPARK_DRIVER_MEMORY', '') or '').strip()
+            or '8g'
+        ) if _portal_run else _renamed_var(
             'migration_edge_spark_driver_memory', 'MIGRATION_EDGE_SPARK_DRIVER_MEMORY',
             'migration_discovery_driver_memory', 'MIGRATION_DISCOVERY_DRIVER_MEMORY',
             '8g',
@@ -858,7 +863,7 @@ def get_config() -> dict:
         # empty.
         'source_count_enabled': _source_count_enabled(
             _var('migration_source_count_enabled', 'MIGRATION_SOURCE_COUNT_ENABLED', ''),
-            _var('migration_source_counts_phase', 'MIGRATION_SOURCE_COUNTS_PHASE', ''),
+            '' if _portal_run else _var('migration_source_counts_phase', 'MIGRATION_SOURCE_COUNTS_PHASE', ''),
         ),
         'source_count_num_executors': _var('migration_source_count_num_executors', 'MIGRATION_SOURCE_COUNT_NUM_EXECUTORS', ''),
         'source_count_executor_cores': _var('migration_source_count_executor_cores', 'MIGRATION_SOURCE_COUNT_EXECUTOR_CORES', ''),
