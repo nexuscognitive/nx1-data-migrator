@@ -129,6 +129,97 @@ class TestDeleteMetadataFolder:
         assert not fs.delete.called
 
 
+def _backup_router(sql_calls, existing, table_type="EXTERNAL", props="[]", drop_raises=False, live_provider=None):
+    def router(sql):
+        sql_calls.append(sql)
+        s = sql.strip()
+        df = MagicMock()
+        name = s.split()[-1]
+        if s.upper().startswith("DESCRIBE FORMATTED"):
+            if name not in existing:
+                raise Exception("not found")
+            rows = [_row("Type", table_type), _row("Table Properties", props)]
+            if name == "db.tbl" and live_provider:
+                rows.append(_row("Provider", live_provider))
+            df.collect.return_value = rows
+        elif s.upper().startswith("DESCRIBE "):
+            if name not in existing:
+                raise Exception("not found")
+            df.collect.return_value = []
+        elif s.upper().startswith("DROP TABLE") and drop_raises:
+            raise Exception("drop failed")
+        else:
+            df.collect.return_value = []
+        return df
+    return router
+
+
+class TestDropBackups:
+
+    def test_external_backup_dropped_without_purge_even_if_live_missing(self, mock_spark):
+        calls = []
+        mock_spark.sql.side_effect = _backup_router(calls, existing={"db.tbl_backup_"})
+        r = ic.cleanup_table(mock_spark, "db.tbl", dry_run=False, drop_backups=True)
+        assert r["status"] == "SKIPPED_NOT_FOUND"
+        assert r["backup_results"] == [{"table": "db.tbl_backup_", "status": "DROPPED", "error": None}]
+        joined = " ".join(calls).upper()
+        assert "DROP TABLE IF EXISTS DB.TBL_BACKUP_" in joined
+        assert "PURGE" not in joined
+
+    def test_both_suffixes_checked(self, mock_spark):
+        mock_spark.sql.side_effect = _backup_router([], existing={"db.tbl_backup_", "db.tbl__BACKUP__"})
+        r = ic.cleanup_table(mock_spark, "db.tbl", dry_run=False, drop_backups=True)
+        assert [b["table"] for b in r["backup_results"]] == ["db.tbl_backup_", "db.tbl__BACKUP__"]
+
+    def test_managed_backup_skipped(self, mock_spark):
+        calls = []
+        mock_spark.sql.side_effect = _backup_router(calls, existing={"db.tbl_backup_"}, table_type="MANAGED")
+        r = ic.cleanup_table(mock_spark, "db.tbl", dry_run=False, drop_backups=True)
+        assert r["backup_results"][0]["status"] == "SKIPPED_MANAGED_BACKUP"
+        assert "DROP TABLE" not in " ".join(calls).upper()
+
+    def test_purge_enabled_external_backup_skipped(self, mock_spark):
+        calls = []
+        mock_spark.sql.side_effect = _backup_router(
+            calls, existing={"db.tbl_backup_"}, props="[external.table.purge=true]"
+        )
+        r = ic.cleanup_table(mock_spark, "db.tbl", dry_run=False, drop_backups=True)
+        assert r["backup_results"][0]["status"] == "SKIPPED_MANAGED_BACKUP"
+        assert "DROP TABLE" not in " ".join(calls).upper()
+
+    def test_dry_run_does_not_drop(self, mock_spark):
+        calls = []
+        mock_spark.sql.side_effect = _backup_router(calls, existing={"db.tbl_backup_"})
+        r = ic.cleanup_table(mock_spark, "db.tbl", dry_run=True, drop_backups=True)
+        assert r["backup_results"][0]["status"] == "DRY_RUN"
+        assert "DROP TABLE" not in " ".join(calls).upper()
+
+    def test_flag_off_ignores_backups(self, mock_spark):
+        calls = []
+        mock_spark.sql.side_effect = _backup_router(calls, existing={"db.tbl_backup_"})
+        r = ic.cleanup_table(mock_spark, "db.tbl", dry_run=False)
+        assert r["backup_results"] == []
+        assert "BACKUP" not in " ".join(calls).upper()
+
+    def test_backups_skipped_when_live_cleanup_failed(self, mock_spark):
+        calls = []
+        mock_spark.sql.side_effect = _backup_router(
+            calls, existing={"db.tbl", "db.tbl_backup_"}, live_provider="iceberg", drop_raises=True
+        )
+        r = ic.cleanup_table(mock_spark, "db.tbl", dry_run=False, drop_backups=True)
+        assert r["status"] == "FAILED"
+        assert r["backup_results"] == []
+        assert "TBL_BACKUP_" not in " ".join(c.upper() for c in calls if "DROP" in c.upper())
+
+    def test_failed_backup_drop_fails_run(self, mock_spark, monkeypatch):
+        mock_spark.sql.side_effect = _backup_router([], existing={"db.tbl_backup_"}, drop_raises=True)
+        r = ic.cleanup_table(mock_spark, "db.tbl", dry_run=False, drop_backups=True)
+        assert r["backup_results"][0]["status"] == "FAILED"
+        monkeypatch.setattr(ic, "build_spark", lambda: mock_spark)
+        monkeypatch.setattr(ic, "cleanup_tables", lambda *a, **k: [r])
+        assert ic.main(["--tables", "db.tbl", "--apply", "--drop-backups"]) == 1
+
+
 class TestCleanupTables:
 
     def test_processes_all_tables(self, mock_spark):

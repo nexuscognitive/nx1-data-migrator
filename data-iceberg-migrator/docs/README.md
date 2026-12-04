@@ -2250,6 +2250,57 @@ spark-submit iceberg_cleanup.py --database db1 --tables tbl_a,tbl_b --apply
 | `SKIPPED_NOT_FOUND`   | Table does not exist                              |
 | `FAILED`              | An error occurred (data untouched)                |
 
+##### `--drop-backups`
+
+Off by default. For each table in `--tables` it also looks for `{tbl}_backup_` and
+`{tbl}__BACKUP__` — even when the live table is missing or not Iceberg. Before
+dropping a backup it reads `DESCRIBE FORMATTED`: only a backup whose `Type` is
+`EXTERNAL` and whose `external.table.purge` property is not `true` is dropped
+(`DROP TABLE IF EXISTS`, **never PURGE**); anything else is left alone and reported
+as `SKIPPED_MANAGED_BACKUP`. Dry run is respected, and each result lists its
+`backup_results` in the summary. A failed backup drop makes the run exit 1.
+
+```bash
+spark-submit iceberg_cleanup.py --tables db1.tbl_a --apply --drop-backups
+```
+
+Rerun sequence after a stale-backup block (confirm the backup is not needed for
+rollback first):
+
+```
+iceberg_cleanup.py --apply --drop-backups   →   DAG 1 (migration_recreate_tables=true)   →   DAG 2
+```
+
+DAG 2 in-place migration of a Parquet/ORC/Avro table that is not yet Iceberg is
+skipped with `INPLACE_STALE_BACKUP` when `{tbl}_backup_` or `{tbl}__BACKUP__`
+exists, because `system.migrate` cannot rename the source onto that name. Nothing
+is dropped automatically.
+
+#### `iceberg_drop_corrupted.py`
+
+For Iceberg tables whose metastore entry exists but whose `metadata_location` file
+is gone (Iceberg cannot load them, so `iceberg_cleanup.py` cannot handle them). It
+reads the table from the metastore without loading Iceberg metadata, confirms
+`table_type = ICEBERG`, and checks the metadata file via Hadoop FileSystem. On
+`--apply` it drops the table through `HiveCatalog.dropTable(identifier, false)`
+(falling back to the external catalog), no purge. With `--delete-metadata-folder`
+it then deletes `<location>/metadata` only. Data files are never deleted. Dry run
+is the default.
+
+```bash
+spark-submit iceberg_drop_corrupted.py --tables db1.tbl_a                 # dry run
+spark-submit iceberg_drop_corrupted.py --tables db1.tbl_a --apply --delete-metadata-folder
+```
+
+| Per-table status           | Meaning                                                       |
+| -------------------------- | ------------------------------------------------------------- |
+| `DRY_RUN`                  | Would be dropped (no `--apply`)                               |
+| `DROPPED`                  | Dropped (no purge)                                            |
+| `SKIPPED_NOT_FOUND`        | Table not in the metastore                                    |
+| `SKIPPED_NOT_ICEBERG`      | `table_type` is not `ICEBERG`                                 |
+| `SKIPPED_METADATA_PRESENT` | Metadata file exists — not corrupted; use `iceberg_cleanup.py` |
+| `FAILED`                   | An error occurred                                             |
+
 ### Propagating the fix to Iceberg tables
 
 If DAG 2 was already run, the Iceberg table inherited the **wrong** partition
