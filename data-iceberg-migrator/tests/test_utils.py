@@ -6,6 +6,7 @@ Tests for shared utility functions:
 """
 
 import json
+import os
 import re
 import subprocess
 import time
@@ -390,9 +391,8 @@ class TestVarPrecedence:
                    'migration_distcp_call_timeout_max_seconds': '21601',
                    'migration_distcp_max_tables_per_batch': '916'}
         # Keys get_config converts rather than copies: (seed, config field, expected).
-        # migration_source_counts_phase is the legacy fallback for
-        # source_count_enabled; only 'skip' changes the result.
-        converted = {'migration_source_counts_phase': ('skip', 'source_count_enabled', False)}
+        # source_count_enabled defaults to True, so only False shows the key was read.
+        converted = {'migration_source_count_enabled': ('false', 'source_count_enabled', False)}
         for key in sorted(m.PORTAL_OWNED_KEYS):
             if key in converted:
                 seed, field, expected = converted[key]
@@ -423,13 +423,11 @@ class TestPerformanceTuningKeysArePortalOwned:
         'migration_distcp_map_java_opts': ('distcp_map_java_opts', '-Xmx3276m'),
         'migration_distcp_client_java_opts': ('distcp_client_java_opts', '-Xmx6g'),
         'migration_discovery_per_table_parallelism': ('discovery_per_table_parallelism', '16'),
-        # Legacy names the page still writes; get_config reads them as fallbacks
-        # for the renamed edge_spark_driver_memory and source_count_enabled.
-        'migration_discovery_driver_memory': ('edge_spark_driver_memory', '4g'),
-        'migration_source_counts_phase': ('source_count_enabled', 'skip'),
+        'migration_edge_spark_driver_memory': ('edge_spark_driver_memory', '4g'),
+        'migration_source_count_enabled': ('source_count_enabled', 'false'),
     }
     # How a page value reads back from get_config, where it is converted.
-    READ_AS = {'migration_source_counts_phase': 'False'}
+    READ_AS = {'migration_source_count_enabled': 'False'}
 
     def test_page_keys_are_owned(self):
         assert set(self.PAGE_KEYS) <= m.PORTAL_OWNED_KEYS
@@ -446,6 +444,20 @@ class TestPerformanceTuningKeysArePortalOwned:
             with TestVarPrecedence._context(triggered_by=m.PORTAL_TRIGGER), \
                     TestVarPrecedence._variables({f'nx1_{key}': value}):
                 assert str(m.get_config()[field]) == self.READ_AS.get(key, value), key
+
+    @pytest.mark.parametrize('legacy_key,value,field', [
+        ('migration_discovery_driver_memory', '2g', 'edge_spark_driver_memory'),
+        ('migration_source_counts_phase', 'skip', 'source_count_enabled'),
+    ])
+    def test_portal_run_ignores_the_legacy_plain_name(self, legacy_key, value, field):
+        """The pre-rename names are not owned, so a portal run must not fall back to them."""
+        with TestVarPrecedence._context(triggered_by=m.PORTAL_TRIGGER), \
+                TestVarPrecedence._variables({}):
+            default = m.get_config()[field]
+        with TestVarPrecedence._context(triggered_by=m.PORTAL_TRIGGER), \
+                TestVarPrecedence._variables({legacy_key: value}), \
+                patch.dict(os.environ, {legacy_key.upper(): value}):
+            assert m.get_config()[field] == default
 
     def test_manual_run_ignores_the_nx1_value(self):
         for key, (field, value) in self.PAGE_KEYS.items():
