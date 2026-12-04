@@ -82,16 +82,13 @@ to end; see its `README.md` for setup and the DAG settings.
 | `s3_endpoint`                      | _(empty)_        | Default S3 endpoint URL (all buckets)                                                                                                                                                                            | `source_to_s3_migration`, `folder_only_data_copy` |
 | `s3_access_key`                    | _(empty)_        | Default S3 access key (all buckets)                                                                                                                                                                              | `source_to_s3_migration`, `folder_only_data_copy` |
 | `s3_secret_key`                    | _(empty)_        | Default S3 secret key (all buckets)                                                                                                                                                                              | `source_to_s3_migration`, `folder_only_data_copy` |
-| `migration_distcp_enable_auto_sizing` | `false`        | Master switch for per-table DistCp sizing. `false`/unset (default): every table is pinned to `migration_distcp_default_mappers`/`migration_distcp_default_bandwidth` (50/100 out of the box) — reproduces the pre-auto-sizing DAG exactly, so an upgrade is a no-op until this is explicitly set. `true`: enables the sizing behavior described below (`migration_distcp_mappers`/`migration_distcp_bandwidth` forced pair, or full auto-sizing from discovered size) | `source_to_s3_migration`, `folder_only_data_copy` |
-| `migration_distcp_mappers`         | _(empty)_        | Only consulted when `migration_distcp_enable_auto_sizing=true`. Number of DistCp mappers. Empty (default) auto-sizes each table from its discovered source size; set together with `migration_distcp_bandwidth` to force a fixed value for every table                           | `source_to_s3_migration`, `folder_only_data_copy` |
-| `migration_distcp_bandwidth`       | _(empty)_        | Bandwidth limit per mapper (MB/s). Empty (default) auto-sizes; must be set together with `migration_distcp_mappers` — one alone fails the DistCp task (`size_distcp_job`), after discovery has already run                                                 | `source_to_s3_migration`, `folder_only_data_copy` |
-| `migration_distcp_target_bytes_per_mapper` | `2147483648`     | Bytes of source data per mapper (2 GiB) before another mapper is added, when auto-sizing                                                                                                                         | `source_to_s3_migration`, `folder_only_data_copy` |
-| `migration_distcp_min_mappers`     | `1`              | Floor on the auto-derived mapper count                                                                                                                                                                           | `source_to_s3_migration`, `folder_only_data_copy` |
-| `migration_distcp_max_mappers`     | `100`            | Ceiling on the auto-derived mapper count                                                                                                                                                                         | `source_to_s3_migration`, `folder_only_data_copy` |
-| `migration_distcp_target_aggregate_mbps` | `2000`           | Total MB/s spread across the mappers; per-mapper bandwidth is this divided by the mapper count                                                                                                                   | `source_to_s3_migration`, `folder_only_data_copy` |
-| `migration_distcp_max_mapper_bandwidth` | `500`            | Per-mapper ceiling (MB/s), applied after the aggregate is divided across mappers. Protects tables with very few files (a handful of huge files, or one huge file) from having the whole aggregate budget piled onto 1-3 mappers, which can exceed real link capacity. Raise or lower to match the measured throughput of the edge-node-to-destination link. Auto-sizing only — ignored when `migration_distcp_mappers`/`migration_distcp_bandwidth` force fixed values | `source_to_s3_migration`, `folder_only_data_copy` |
-| `migration_distcp_default_mappers` | `50`             | Mapper count used when the source size probe returns nothing usable                                                                                                                                              | `source_to_s3_migration`, `folder_only_data_copy` |
-| `migration_distcp_default_bandwidth` | `100`            | Per-mapper bandwidth (MB/s) used when the source size probe returns nothing usable                                                                                                                               | `source_to_s3_migration`, `folder_only_data_copy` |
+| `migration_distcp_total_mappers` | _(unset)_ | Queue budget: map containers shared by all running DistCp jobs. Set all three budget keys or none; see [DistCp Performance Tuning](DistCp_Performance_Tuning.md) | `source_to_s3_migration`, `folder_only_data_copy` |
+| `migration_distcp_total_bandwidth_mbps` | _(unset)_ | Queue budget: MB/s shared by all running DistCp mappers | `source_to_s3_migration`, `folder_only_data_copy` |
+| `migration_distcp_concurrent_jobs` | _(unset)_ | Queue budget: DistCp jobs at once across all runs of this copy, and the size of its pool `migration_distcp_<suffix>` (create the pool first). Every job gets `total_mappers // concurrent_jobs` mappers and the matching bandwidth share | `source_to_s3_migration`, `folder_only_data_copy` |
+| `migration_distcp_mappers`         | _(empty)_        | No budget: set together with `migration_distcp_bandwidth` to fix every job's mapper count; one without the other fails the run | `source_to_s3_migration`, `folder_only_data_copy` |
+| `migration_distcp_bandwidth`       | _(empty)_        | No budget: set together with `migration_distcp_mappers` to fix every job's MB/s per mapper | `source_to_s3_migration`, `folder_only_data_copy` |
+| `migration_distcp_default_mappers` | `50`             | No budget and no fixed pair: mappers per job | `source_to_s3_migration`, `folder_only_data_copy` |
+| `migration_distcp_default_bandwidth` | `100`            | No budget and no fixed pair: MB/s per mapper | `source_to_s3_migration`, `folder_only_data_copy` |
 | `migration_distcp_strategy`        | `dynamic`        | Copy strategy passed to DistCp `-strategy`                                                                                                                                                                       | `source_to_s3_migration`, `folder_only_data_copy` |
 | `migration_distcp_map_memory_mb`   | _(empty)_        | When set, emits `-Dmapreduce.map.memory.mb`; empty emits nothing                                                                                                                                                 | `source_to_s3_migration`, `folder_only_data_copy` |
 | `migration_distcp_map_java_opts`   | _(empty)_        | When set, emits `-Dmapreduce.map.java.opts` (shell-quoted); empty emits nothing                                                                                                                                  | `source_to_s3_migration`, `folder_only_data_copy` |
@@ -104,8 +101,8 @@ to end; see its `README.md` for setup and the DAG settings.
 | `MIGRATION_VALIDATION_MAX_CONCURRENT` | `3`          | Concurrent destination-validation tasks per DAG run. **Env-only** — read at DAG parse time, so it must be set in `env.shared` and redeployed with `deploy.py`; there is no equivalent Airflow Variable | `source_to_s3_migration`                          |
 | `migration_discovery_max_concurrent` | `3`          | Concurrent table-discovery tasks per DAG run. Each runs a `pyspark` driver on the edge node, so size it to the edge's memory. Read at DAG parse time as Airflow Variable → env var `MIGRATION_DISCOVERY_MAX_CONCURRENT` → default | `source_to_s3_migration`                          |
 | `migration_distcp_checkpoint_location` | `<migration_tracking_location>/_distcp_checkpoints` | S3 prefix for per-table, per-attempt DistCp checkpoint JSON. The edge node writes with Hadoop FS; the Spark status task lists and reads checkpoint objects. Deleted at the end of each run. | `source_to_s3_migration` |
-| `migration_discovery_driver_memory` | _(empty)_ | Optional `--driver-memory` passed to the remote `pyspark` table-discovery process; empty leaves Spark's default unchanged. | `source_to_s3_migration` |
-| `migration_discovery_spark_master` | `local[*]`       | Spark master for the remote table-discovery `pyspark` process. Use `yarn` to run discovery on the cluster when the edge node cannot hold the driver.                                                             | `source_to_s3_migration`                          |
+| `migration_edge_spark_driver_memory` | `8g` | Optional `--driver-memory` for every remote `pyspark` job on the edge node (table discovery and source counts); set `1g` for Spark's own default. Replaces `migration_discovery_driver_memory` (still read while unset). | `source_to_s3_migration` |
+| `migration_edge_spark_master` | `local[*]`       | Spark master for every remote `pyspark` job on the edge node (table discovery and source counts). Use `yarn` to run them on the cluster when the edge node cannot hold the driver; they then use `migration_yarn_queue_name`. Replaces `migration_discovery_spark_master` (still read while unset). | `source_to_s3_migration` |
 | `migration_metastore_socket_timeout` | `600s`         | `hive.metastore.client.socket.timeout` for the discovery Spark session; raise for metastores slow on `DESCRIBE FORMATTED`.                                                                                        | `source_to_s3_migration`                          |
 | `migration_metastore_failure_retries` | `5`           | `hive.metastore.failure.retries` for the discovery Spark session; Hive client reconnects to HMS this many times.                                                                                                  | `source_to_s3_migration`                          |
 | `migration_metastore_retry_attempts` | `4`            | Python-level `DESCRIBE FORMATTED` retries per table when the HMS client exhausts its own retries with `Failed to get table info from metastore`.                                                                 | `source_to_s3_migration`                          |
@@ -118,19 +115,15 @@ to end; see its `README.md` for setup and the DAG settings.
 | `migration_email_recipients`       | _(empty)_        | Comma-separated email addresses for reports                                                                                                                                                                      | All DAGs                                          |
 | `hdfs_nameservice`                 | _(empty)_        | HDFS HA nameservice (e.g. `mycluster`); leave empty for MapR                                                                                                                                                     | `source_to_s3_migration`, `folder_only_data_copy` |
 
-> **Upgrading an existing deployment:** auto-sizing only engages when
-> `migration_distcp_enable_auto_sizing` is `true` **and**
-> `migration_distcp_mappers` **and** `migration_distcp_bandwidth` are unset at *every*
-> tier — Airflow Variable, then env var, then the built-in default. Deployments created
-> from an earlier `env.shared.example` carry `MIGRATION_DISTCP_MAPPERS=50` and
-> `MIGRATION_DISTCP_BANDWIDTH=100` in their **deployed** `env.shared`, which is a
-> fully-set pair, so the DAG keeps using those fixed values and auto-sizing never runs.
-> Changing `env.shared.example` in this repo does not affect an already-deployed
-> `env.shared`. Either delete both lines from `env.shared` and redeploy, or set both
-> Airflow Variables to an **empty string** — Airflow reports an empty Variable as
-> present, so it masks the env file where deleting the Variable would expose it.
-> `[DistCp] Sizing mode:` in the task log says which mode is active. See
-> [DistCp Performance Tuning](DistCp_Performance_Tuning.md) for how each mode sizes a copy.
+> **Upgrading an existing deployment:** auto-sizing is retired, and its six keys
+> (`migration_distcp_enable_auto_sizing`, `_target_bytes_per_mapper`, `_min_mappers`,
+> `_max_mappers`, `_target_aggregate_mbps`, `_max_mapper_bandwidth`) are ignored with a
+> warning. Without a queue budget every job gets fixed values: the
+> `migration_distcp_mappers`/`migration_distcp_bandwidth` pair if both are set at any tier
+> (Airflow Variable, then the deployed env file), otherwise the defaults (50 × 100 MB/s).
+> Unlike before, the pair now applies even though auto-sizing is off: a deployment whose
+> `env.shared` carries a pair other than 50/100 starts using it. The pair from the earlier
+> `env.shared.example` (50/100) is the same as the defaults, so it changes nothing.
 
 
 #### Service account configuration
@@ -662,8 +655,8 @@ it once the estimate passes 7.2 hours — nine tenths of the eight-hour task
 timeout, which is the most any batch can be budgeted. Between those two figures
 a table retries silently: expect it to succeed on a later attempt rather than to
 be announced in advance. Either way it is not stuck, because every copy runs
-`-update` and each attempt resumes where the last stopped. Past roughly three
-attempts' worth of work, split the table at the source. Raising that ceiling
+`-update` and each attempt resumes where the last stopped. Past roughly two
+attempts' worth of work (the default; `migration_task_retries` changes it), split the table at the source. Raising that ceiling
 past 28200 seconds requires raising `SSH_COMMAND_TIMEOUT` with it, or an
 abandoned copy can leave an orphaned YARN job writing to the destination.
 
@@ -682,7 +675,8 @@ all — nothing was copied. `batch budget exhausted while copying this table`
 means the copy had started; how much landed is in the row's own byte and file
 counts. Both are followed by an automatic retry, and because every copy runs
 `-update`, each attempt resumes where the last stopped rather than starting
-over. If a table still fails after all three attempts, it needs more time than
+over. If a table still fails after all attempts (two by default, configurable through
+`migration_task_retries`), it needs more time than
 one task can be given — split it at the source, or have the eight-hour task
 timeout raised in the DAG source — unlike the settings above, it is a constant
 in code rather than a configurable value. `not processed by any batch` means no
@@ -954,8 +948,8 @@ finalize_run
   - If exists, runs `hadoop distcp -update` (incremental sync)
   - If new, runs full copy
 - **DistCp configuration:**
-  - Mapper count and per-mapper bandwidth: 50 × 100 MB/s for every table by default; with
-    `migration_distcp_enable_auto_sizing=true`, sized per table or forced to a fixed pair
+  - Mapper count and per-mapper bandwidth: the job's share of the queue budget, or fixed
+    values without one (50 × 100 MB/s by default); the task runs in the copy's pool
     (see [DistCp Performance Tuning](DistCp_Performance_Tuning.md))
   - Dynamic strategy for load balancing
   - S3 credentials passed via `-D` properties
@@ -2255,6 +2249,57 @@ spark-submit iceberg_cleanup.py --database db1 --tables tbl_a,tbl_b --apply
 | `SKIPPED_NOT_ICEBERG` | Table is Hive, not Iceberg — left untouched       |
 | `SKIPPED_NOT_FOUND`   | Table does not exist                              |
 | `FAILED`              | An error occurred (data untouched)                |
+
+##### `--drop-backups`
+
+Off by default. For each table in `--tables` it also looks for `{tbl}_backup_` and
+`{tbl}__BACKUP__` — even when the live table is missing or not Iceberg. Before
+dropping a backup it reads `DESCRIBE FORMATTED`: only a backup whose `Type` is
+`EXTERNAL` and whose `external.table.purge` property is not `true` is dropped
+(`DROP TABLE IF EXISTS`, **never PURGE**); anything else is left alone and reported
+as `SKIPPED_MANAGED_BACKUP`. Dry run is respected, and each result lists its
+`backup_results` in the summary. A failed backup drop makes the run exit 1.
+
+```bash
+spark-submit iceberg_cleanup.py --tables db1.tbl_a --apply --drop-backups
+```
+
+Rerun sequence after a stale-backup block (confirm the backup is not needed for
+rollback first):
+
+```
+iceberg_cleanup.py --apply --drop-backups   →   DAG 1 (migration_recreate_tables=true)   →   DAG 2
+```
+
+DAG 2 in-place migration of a Parquet/ORC/Avro table that is not yet Iceberg is
+skipped with `INPLACE_STALE_BACKUP` when `{tbl}_backup_` or `{tbl}__BACKUP__`
+exists, because `system.migrate` cannot rename the source onto that name. Nothing
+is dropped automatically.
+
+#### `iceberg_drop_corrupted.py`
+
+For Iceberg tables whose metastore entry exists but whose `metadata_location` file
+is gone (Iceberg cannot load them, so `iceberg_cleanup.py` cannot handle them). It
+reads the table from the metastore without loading Iceberg metadata, confirms
+`table_type = ICEBERG`, and checks the metadata file via Hadoop FileSystem. On
+`--apply` it drops the table through `HiveCatalog.dropTable(identifier, false)`
+(falling back to the external catalog), no purge. With `--delete-metadata-folder`
+it then deletes `<location>/metadata` only. Data files are never deleted. Dry run
+is the default.
+
+```bash
+spark-submit iceberg_drop_corrupted.py --tables db1.tbl_a                 # dry run
+spark-submit iceberg_drop_corrupted.py --tables db1.tbl_a --apply --delete-metadata-folder
+```
+
+| Per-table status           | Meaning                                                       |
+| -------------------------- | ------------------------------------------------------------- |
+| `DRY_RUN`                  | Would be dropped (no `--apply`)                               |
+| `DROPPED`                  | Dropped (no purge)                                            |
+| `SKIPPED_NOT_FOUND`        | Table not in the metastore                                    |
+| `SKIPPED_NOT_ICEBERG`      | `table_type` is not `ICEBERG`                                 |
+| `SKIPPED_METADATA_PRESENT` | Metadata file exists — not corrupted; use `iceberg_cleanup.py` |
+| `FAILED`                   | An error occurred                                             |
 
 ### Propagating the fix to Iceberg tables
 

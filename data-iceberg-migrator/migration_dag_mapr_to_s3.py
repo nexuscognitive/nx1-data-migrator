@@ -47,9 +47,12 @@ from migrator_utils.migrations.shared import (
     build_s3_opts,
     cluster_login,
     distcp_batching_mode,
+    distcp_job_size,
     distcp_jvm_opts,
+    distcp_pool,
     distcp_sizing_mode,
     effective_source_metrics,
+    ensure_tracking_columns,
     estimate_distcp_cost,
     execute_with_iceberg_retry,
     find_destination_conflicts,
@@ -59,7 +62,7 @@ from migrator_utils.migrations.shared import (
     pack_tables_into_batches,
     permanent_fail,
     resolve_batch_cap,
-    size_distcp_job,
+    resolve_task_retries,
     source_relative_dest_path,
     sql_quote,
     track_duration,
@@ -474,10 +477,92 @@ def _duration_setting(config: dict, key: str, default: str) -> str:
     return v if re.fullmatch(r"\d+(ms|s|m|h)?", v) else default
 
 
-def _discovery_master(config: dict) -> str:
-    """Spark master for discovery; local[*] unless configured (e.g. yarn)."""
-    v = str(config.get("discovery_spark_master") or "").strip()
+def _edge_spark_master(config: dict) -> str:
+    """Spark master for the edge-node pyspark jobs (discovery, source counts);
+    local[*] unless configured (e.g. yarn)."""
+    v = str(config.get("edge_spark_master") or "").strip()
     return v if re.fullmatch(r"[A-Za-z0-9_\[\]*:.,/-]+", v) else "local[*]"
+
+
+def _yarn_queue_flag(config: dict, master: str) -> str:
+    """` --queue <q>` for a pyspark job on YARN, else "".
+
+    Discovery, the source counts and DistCp share one YARN queue,
+    migration_yarn_queue_name (validated in get_config). A local master runs
+    on the edge node and never reaches YARN, so it gets no flag.
+    """
+    queue = str(config.get("yarn_queue_name") or "").strip()
+    if not queue or not master.lower().startswith("yarn"):
+        return ""
+    return f" --queue {shlex.quote(queue)}"
+
+
+_SPARK_MEMORY_RE = r"\d+[kmgtKMGT]?[bB]?"
+
+# Marks one per-table result line in the source count job's stdout.
+_COUNT_RESULT_MARKER = "===COUNT_RESULT==="
+
+
+def _source_count_spark_flags(config: dict) -> str:
+    """pyspark flags for the post-copy source count job.
+
+    Master, driver memory and queue are the settings every edge job shares;
+    executor flags are emitted only when set. With no source_count_* key set
+    this is the same command discovery runs. An invalid value is dropped with
+    a warning rather than reaching the remote shell.
+    """
+    master = _edge_spark_master(config)
+    flags = [f"--master {shlex.quote(master)}"]
+
+    def _add(flag: str, key: str, pattern: str) -> None:
+        value = str(config.get(key) or "").strip()
+        if not value:
+            return
+        if not re.fullmatch(pattern, value):
+            logger.warning(f"[SourceCounts] Ignoring invalid {key}={value!r}")
+            return
+        flags.append(f"{flag} {shlex.quote(value)}")
+
+    _add("--driver-memory", "edge_spark_driver_memory", _SPARK_MEMORY_RE)
+    _add("--num-executors", "source_count_num_executors", r"[1-9]\d*")
+    _add("--executor-cores", "source_count_executor_cores", r"[1-9]\d*")
+    _add("--executor-memory", "source_count_executor_memory", _SPARK_MEMORY_RE)
+    return " " + " ".join(flags) + _yarn_queue_flag(config, master)
+
+
+def _parse_count_results(text: str, marker: str | None = None) -> list[dict]:
+    """Per-table count results from the results file (one JSON object per line)
+    or from stdout (lines carrying ``marker``). Unparseable lines are skipped: a
+    line cut off by a kill is just a table without a result."""
+    results = []
+    for line in (text or "").splitlines():
+        if marker:
+            pos = line.find(marker)
+            if pos == -1:
+                continue
+            line = line[pos + len(marker):]
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(record, dict) and record.get("source_table"):
+            results.append(record)
+    return results
+
+
+def _read_remote_text(sftp, path: str) -> str:
+    """Contents of a remote file, or '' when it does not exist yet."""
+    try:
+        with sftp.file(path, "r") as f:
+            data = f.read()
+    except IOError:
+        return ""
+    if isinstance(data, bytes):
+        return data.decode("utf-8", "replace")
+    return data if isinstance(data, str) else ""
 
 
 def _skippable_discovery_message(table: dict) -> str:
@@ -794,7 +879,7 @@ def _kill_yarn_apps(ssh, app_ids: list[str], config: dict, label: str) -> None:
 default_args = {
     "owner": _resolve_dag_owner(),
     "depends_on_past": False,
-    "retries": 2,
+    "retries": resolve_task_retries(),
     "retry_delay": timedelta(minutes=5),
 }
 
@@ -1207,11 +1292,9 @@ def init_tracking_tables(spark) -> dict:
             LOCATION '{tracking_loc}/migration_table_status'
         """)
 
-    # Idempotently add partition-schema validation columns to tracking tables
-    # created by an earlier DAG version (CREATE TABLE IF NOT EXISTS above is a
-    # no-op for an existing table, so new columns would otherwise be missing and
-    # the INSERT/UPDATE statements that reference them would fail).
-    for _col_name, _col_type in (
+    # CREATE TABLE IF NOT EXISTS above leaves a table made by an earlier DAG
+    # version as it was; add the columns this version writes.
+    ensure_tracking_columns(spark, f"{tracking_db}.migration_table_status", (
         ("partition_schema_json", "STRING"),
         ("partition_schema_match", "BOOLEAN"),
         ("partition_schema_differences", "STRING"),
@@ -1221,34 +1304,11 @@ def init_tracking_tables(spark) -> dict:
         ("source_count_status", "STRING"),
         ("source_count_phase", "STRING"),
         ("source_count_error", "STRING"),
-    ):
-        try:
-            spark.sql(
-                f"ALTER TABLE {tracking_db}.migration_table_status "
-                f"ADD COLUMN {_col_name} {_col_type}"
-            )
-            logger.info(
-                f"[init_tracking_tables] Added column {_col_name} to migration_table_status"
-            )
-        except Exception:
-            # Column already exists — expected on every run after the first.
-            pass
-
-    for _col_name, _col_type in (
+    ))
+    ensure_tracking_columns(spark, f"{tracking_db}.migration_runs", (
         ("service_account_user_id", "STRING"),
         ("service_account_source", "STRING"),
-    ):
-        try:
-            spark.sql(
-                f"ALTER TABLE {tracking_db}.migration_runs "
-                f"ADD COLUMN {_col_name} {_col_type}"
-            )
-            logger.info(
-                f"[init_tracking_tables] Added column {_col_name} to migration_runs"
-            )
-        except Exception:
-            # Column already exists — expected on every run after the first.
-            pass
+    ))
 
     return {"status": "initialized", "database": tracking_db}
 
@@ -1579,30 +1639,6 @@ def discover_tables_via_spark_ssh(db_config: dict, **context) -> dict:
         cached_by_identity, ensure_ascii=True, separators=(",", ":")
     )
 
-    counts_in_discovery = config.get("source_counts_phase", "discovery") == "discovery"
-    full_count_code = (
-        '        try:\n'
-        '            row_count = spark.sql(\n'
-        '                "SELECT COUNT(*) as c FROM {0}.{1}".format(src_db, tbl)\n'
-        '            ).collect()[0].c\n'
-        '        except Exception:\n'
-        '            pass\n'
-        if counts_in_discovery
-        else ""
-    )
-    filtered_count_code = (
-        '        if partition_filter_active and filtered_partitions:\n'
-        '            try:\n'
-        '                where_clause = partitions_to_where_clause(filtered_partitions)\n'
-        '                row_count = spark.sql(\n'
-        '                    "SELECT COUNT(*) as c FROM {0}.{1} WHERE ".format(src_db, tbl) + where_clause\n'
-        '                ).collect()[0].c\n'
-        '            except Exception:\n'
-        '                pass\n'
-        if counts_in_discovery
-        else ""
-    )
-
     with ssh.get_conn() as client:
         _, cmd_stdout, _ = client.exec_command(f"mkdir -p {temp_dir}", timeout=60)
         cmd_stdout.channel.recv_exit_status()
@@ -1650,7 +1686,8 @@ dest_endpoint = "{dest_endpoint_escaped}"
 tokens = json.loads('{tokens_json_escaped}')
 exclude_tokens = json.loads('{exclude_tokens_json_escaped}')
 filter_expr = "{filter_expr_escaped}"
-COUNT_DEFAULT = {count_default}
+# Row counts are never taken here: collect_source_counts_ssh counts after the copy.
+COUNT_DEFAULT = None
 
 # Per-table discovery checkpoints: on retry, skip tables whose record has
 # already been loaded. The dict is pre-populated by the Airflow task (which
@@ -1964,7 +2001,6 @@ def discover_one_table(tbl):
                 file_format = "TEXTFILE"
 
         row_count = COUNT_DEFAULT
-{full_count_code}
 
         partition_cols_from_describe = []
         in_partition_section = False
@@ -2067,9 +2103,6 @@ def discover_one_table(tbl):
                 partition_file_counts[part_str] = part_files
                 filtered_source_size += part_size
                 filtered_file_count  += part_files
-
-        # Filtered row count
-{filtered_count_code}
 
         is_partitioned = partition_definition
         unregistered_partitions = partition_definition and registered_partition_count == 0
@@ -2187,9 +2220,6 @@ spark.stop()
             ),
             temp_dir=temp_dir,
             include_db_in_path=include_db_in_path,
-            count_default="0" if counts_in_discovery else "None",
-            full_count_code=full_count_code.rstrip("\n"),
-            filtered_count_code=filtered_count_code.rstrip("\n"),
             hive_scratch_dir=_hive_scratch_dir(config),
             metastore_retry_attempts=_int_setting(config, "metastore_retry_attempts", 4, 1, 10),
             metastore_retry_backoff_seconds=_int_setting(
@@ -2225,15 +2255,17 @@ spark.stop()
         sftp.close()
 
         # local[*] runs executors inside the driver JVM, so --driver-memory is the only heap knob.
-        _drv_mem = str(config.get("discovery_driver_memory") or "").strip()
+        _drv_mem = str(config.get("edge_spark_driver_memory") or "").strip()
         _drv_flag = f" --driver-memory {shlex.quote(_drv_mem)}" if _drv_mem else ""
 
-        _master = shlex.quote(_discovery_master(config))
+        _raw_master = _edge_spark_master(config)
+        _master = shlex.quote(_raw_master)
+        _queue_flag = _yarn_queue_flag(config, _raw_master)
 
         # Use pyspark < script.py instead of spark-submit
         cmd = f"""
 cd {temp_dir}
-pyspark --master {_master}{_drv_flag} < {script_path} 2>&1 | tee discovery_{run_id}_{src_db}_{dest_db}_{dest_bucket_slug}.log
+pyspark --master {_master}{_drv_flag}{_queue_flag} < {script_path} 2>&1 | tee discovery_{run_id}_{src_db}_{dest_db}_{dest_bucket_slug}.log
 """
         _, stdout, stderr = client.exec_command(
             _login_shell(cmd, config.get("cluster_type", "MapR")),
@@ -2481,7 +2513,7 @@ def record_discovered_tables(discovery: dict, spark, **context) -> dict:
         full_table_row_count = (
             "NULL" if full_table_row_count is None else full_table_row_count
         )
-        count_phase_sql = sql_quote(config.get("source_counts_phase", "discovery"))
+        count_phase_sql = "post_copy" if config.get("source_count_enabled", True) else "skip"
         count_status_sql = "COLLECTED" if counts_present else "NOT_COLLECTED"
         full_table_partition_count = t.get(
             "full_table_partition_count", t.get("partition_count", 0)
@@ -2770,9 +2802,12 @@ def run_distcp_ssh(
     temp_dir = cluster_setup["temp_dir"]
     distcp_log_dir = cluster_setup.get("distcp_log_dir") or temp_dir
     preserve_delete = config.get("distcp_preserve_delete", True)
-    # Once per task: size_distcp_job's forced branch returns silently, so without
-    # this a pinned -m 1 reads exactly like auto-sizing that chose 1.
-    logger.info(f"[DistCp] Sizing mode: {distcp_sizing_mode(config)}")
+    # Once per task: every job of this task gets the same -m/-bandwidth, and the
+    # pool is what keeps the budget's concurrency across runs.
+    logger.info(
+        f"[DistCp] Sizing mode: {distcp_sizing_mode(config)} | "
+        f"pool={getattr(context.get('task'), 'pool', 'unknown')}"
+    )
     jvm_opts = distcp_jvm_opts(config)
     # shlex.quote leaves a bare word like 'dynamic' untouched, so the default
     # command is byte-identical to the pre-branch hardcoded -strategy dynamic.
@@ -2974,9 +3009,7 @@ def run_distcp_ssh(
         # different from the one this loop runs.
         effective_size, effective_file_count = effective_source_metrics(t)
 
-        mappers, bandwidth = size_distcp_job(
-            effective_size, effective_file_count, config
-        )
+        mappers, bandwidth = distcp_job_size(config)
         table_estimate = estimate_distcp_cost(t, config)
         call_timeout = _call_timeout_seconds(table_estimate, config)
         logger.info(
@@ -3128,27 +3161,15 @@ def run_distcp_ssh(
                 for part_idx, (part_name, (src_part, dst_part)) in enumerate(
                     zip(non_empty_partitions, partition_copy_pairs, strict=True)
                 ):
-                    # Each partition is its own DistCp job, so it gets its own
-                    # mapper count. Sizing every one at the table level would
-                    # give a ten-file partition the whole table's mappers.
+                    # Every partition job gets the same budget share as any other
+                    # job. Its size is only apportioned for its own call timeout.
                     part_files = partition_file_counts.get(part_name, 0)
-                    if part_files > 0:
-                        # Discovery records a file count per partition but not a
-                        # size, so apportion the table's bytes by file share.
-                        part_size = (
-                            effective_size * part_files // effective_file_count
-                            if effective_file_count > 0
-                            else 0
-                        )
-                        part_mappers, part_bandwidth = size_distcp_job(
-                            part_size, part_files, config
-                        )
-                    else:
-                        # No per-partition count (empty dict from an older
-                        # discovery payload). Keep the table-level sizing rather
-                        # than reading the absence as a one-file partition.
-                        part_size = 0
-                        part_mappers, part_bandwidth = mappers, bandwidth
+                    part_size = (
+                        effective_size * part_files // effective_file_count
+                        if part_files > 0 and effective_file_count > 0
+                        else 0
+                    )
+                    part_mappers, part_bandwidth = mappers, bandwidth
                     # Debug, not info: a 200-partition table would flood the log.
                     logger.debug(
                         f"[DistCp]   Partition {part_name}: {part_mappers} mappers "
@@ -4563,20 +4584,43 @@ def update_table_create_status(table_result: dict, spark) -> dict:
 @task
 @track_duration
 def collect_source_counts_ssh(table_result: dict, cluster_setup: dict, **context) -> dict:
-    """Run the source row counts that discovery skipped, after copy and table creation."""
+    """Run the source row counts that discovery skipped, after copy and table creation.
+
+    Off when migration_source_count_enabled is false: every table keeps no
+    source count and validation reports its row count as not checked.
+
+    One pyspark job per batch on the edge node, with the shared edge Spark
+    master, driver memory and YARN queue and the ``source_count_*`` executor
+    settings. Inside it, tables run largest first on a
+    thread pool, and each result is appended to a results file on the edge as
+    soon as that table finishes. A retry of this task instance reads that file
+    and only counts what is still missing; a result is reused only while the
+    table's DistCp completion time is unchanged, so a re-copy is re-counted.
+    """
     config = get_config()
-    if (
-        config.get("source_counts_phase") != "post_copy"
-        or not isinstance(table_result, dict)
-        or "tables" not in table_result
-    ):
+    # Local override: a MIGRATION_SOURCE_COUNT_* env value beats the Airflow Variable
+    # for this task only. Empty env values are ignored, so the Variable still applies.
+    for _key_name in list(config):
+        if _key_name.startswith("source_count_"):
+            _env_val = os.environ.get("MIGRATION_" + _key_name.upper(), "").strip()
+            if _env_val and isinstance(config[_key_name], bool):
+                config[_key_name] = _env_val.lower() in ("1", "true", "yes", "y", "on")
+            elif _env_val:
+                config[_key_name] = _env_val
+    if not isinstance(table_result, dict) or "tables" not in table_result:
+        return table_result
+    if not config.get("source_count_enabled", True):
+        logger.info(
+            "[SourceCounts] Skipped: migration_source_count_enabled is false, "
+            "so row counts will be reported as not checked."
+        )
         return table_result
 
     def _key(item: dict) -> tuple:
         return (str(item.get("source_table")), str(item.get("partition_filter") or ""))
 
-    copied = {
-        _key(r)
+    copied_at = {
+        _key(r): str(r.get("distcp_completed_at") or "")
         for r in table_result.get("distcp_results", [])
         if r.get("status") == "COMPLETED"
     }
@@ -4588,13 +4632,50 @@ def collect_source_counts_ssh(table_result: dict, cluster_setup: dict, **context
     eligible = [
         t
         for t in table_result["tables"]
-        if _key(t) in copied and _key(t) in created and t.get("row_count") is None
+        if _key(t) in copied_at and _key(t) in created and t.get("row_count") is None
     ]
     if not eligible:
         return table_result
 
+    def _size(t: dict) -> int:
+        if t.get("partition_filter_active"):
+            return t.get("filtered_source_size_bytes") or 0
+        return t.get("source_total_size_bytes") or 0
+
+    # Largest first: the biggest table bounds the batch, so it must not start last.
+    eligible.sort(key=_size, reverse=True)
+
     run_id = table_result["run_id"]
     src_db = table_result["source_database"]
+
+    ti = context.get("ti")
+    task_obj = context.get("task") or getattr(ti, "task", None)
+    max_tries = (getattr(task_obj, "retries", 0) or 0) + 1
+    is_final_attempt = ti is not None and (ti.try_number or 0) >= max_tries
+    map_index = getattr(ti, "map_index", None)
+    map_index = map_index if isinstance(map_index, int) and map_index >= 0 else 0
+
+    ssh = SSHHook(ssh_conn_id=config["ssh_conn_id"])
+    slug = re.sub(r"[^a-zA-Z0-9_-]", "_", f"{run_id}_{src_db}")
+    # Stable across retries of this mapped instance, so a retry finds the results
+    # file the previous attempt left behind.
+    state_dir = f"{cluster_setup['temp_dir']}/source_counts_{slug}_m{map_index}"
+    results_path = f"{state_dir}/count_results.jsonl"
+
+    counted: dict = {}
+
+    def _take(records: list[dict], reused: bool) -> None:
+        for rec in records:
+            key = _key(rec)
+            if key not in copied_at:
+                continue
+            if reused and (
+                rec.get("count_status") != "COLLECTED"
+                or str(rec.get("copied_at") or "") != copied_at[key]
+            ):
+                continue
+            counted[key] = dict(rec, reused=reused)
+
     inputs = [
         {
             "source_database": t.get("source_database", src_db),
@@ -4602,27 +4683,25 @@ def collect_source_counts_ssh(table_result: dict, cluster_setup: dict, **context
             "partition_filter": t.get("partition_filter"),
             "partition_filter_active": bool(t.get("partition_filter_active")),
             "filtered_partitions": t.get("filtered_partitions") or [],
+            "copied_at": copied_at[_key(t)],
         }
         for t in eligible
     ]
 
-    ti = context.get("ti")
-    task_obj = context.get("task") or getattr(ti, "task", None)
-    max_tries = (getattr(task_obj, "retries", 0) or 0) + 1
-    is_final_attempt = ti is not None and (ti.try_number or 0) >= max_tries
-
-    ssh = SSHHook(ssh_conn_id=config["ssh_conn_id"])
-    slug = re.sub(r"[^a-zA-Z0-9_-]", "_", f"{run_id}_{src_db}")
-    temp_dir = f"{cluster_setup['temp_dir']}/source_counts_{slug}_{uuid.uuid4().hex[:8]}"
-
     pyspark_script = """# -*- coding: utf-8 -*-
 import contextlib
 import json
+import os
 import sys
+import time
 from multiprocessing.dummy import Pool as ThreadPool
 from pyspark.sql import SparkSession
-sys.path.insert(0, "{temp_dir}")
+sys.path.insert(0, "{state_dir}")
 from partition_utils import partitions_to_where_clause
+
+AGGREGATE_PUSHDOWN = {aggregate_pushdown}
+COUNT_FULL_TABLE = {count_full_table}
+RESULTS_PATH = "{results_path}"
 
 spark = SparkSession.builder \\
     .appName("source_counts_{slug}") \\
@@ -4635,8 +4714,12 @@ spark = SparkSession.builder \\
     .enableHiveSupport() \\
     .getOrCreate()
 spark.sparkContext.setLogLevel("ERROR")
+if AGGREGATE_PUSHDOWN:
+    # COUNT(*) on Parquet/ORC is answered from file footers; other formats scan as before.
+    spark.conf.set("spark.sql.parquet.aggregatePushdown", "true")
+    spark.conf.set("spark.sql.orc.aggregatePushdown", "true")
 
-with open("{temp_dir}/count_input.json") as f:
+with open("{state_dir}/count_input.json") as f:
     entries = json.load(f)
 
 def _err(e):
@@ -4645,46 +4728,64 @@ def _err(e):
     except Exception:
         return repr(e)[:500]
 
+def _count(sql):
+    return spark.sql(sql).collect()[0].c
+
 def count_one(e):
     out = {{
         "source_database": e["source_database"],
         "source_table": e["source_table"],
         "partition_filter": e.get("partition_filter"),
+        "copied_at": e.get("copied_at"),
         "row_count": None,
         "full_table_row_count": None,
         "count_status": "FAILED",
         "count_error": None,
+        "count_seconds": None,
     }}
+    t0 = time.time()
     try:
         name = "{{0}}.{{1}}".format(e["source_database"], e["source_table"])
-        full_count = spark.sql("SELECT COUNT(*) as c FROM " + name).collect()[0].c
-        row_count = full_count
+        full_sql = "SELECT COUNT(*) as c FROM " + name
         if e.get("partition_filter_active") and e.get("filtered_partitions"):
+            # Only the migrated partitions are scanned (partition pruning).
             where_clause = partitions_to_where_clause(e["filtered_partitions"])
-            row_count = spark.sql(
-                "SELECT COUNT(*) as c FROM " + name + " WHERE " + where_clause
-            ).collect()[0].c
+            row_count = _count(full_sql + " WHERE " + where_clause)
+            full_count = _count(full_sql) if COUNT_FULL_TABLE else None
+        else:
+            row_count = _count(full_sql)
+            full_count = row_count
         out["row_count"] = row_count
         out["full_table_row_count"] = full_count
         out["count_status"] = "COLLECTED"
     except Exception as ex:
         out["count_error"] = _err(ex)
+    out["count_seconds"] = round(time.time() - t0, 1)
     return out
 
-with contextlib.closing(ThreadPool({per_table_parallelism})) as pool:
-    results = pool.map(count_one, entries)
+def emit(result):
+    line = json.dumps(result)
+    # Appended and synced per table, so a kill or timeout keeps every finished count.
+    with open(RESULTS_PATH, "a") as f:
+        f.write(line + "\\n")
+        f.flush()
+        os.fsync(f.fileno())
+    print ("{marker}" + line)
+    sys.stdout.flush()
 
-print ("===JSON_START===")
-sys.stdout.flush()
-print (json.dumps(results))
-sys.stdout.flush()
-print ("===JSON_END===")
-sys.stdout.flush()
+# chunksize 1: each idle thread takes the next-largest table, in order.
+with contextlib.closing(ThreadPool({per_table_parallelism})) as pool:
+    for result in pool.imap_unordered(count_one, entries, 1):
+        emit(result)
 
 spark.stop()
 """.format(
-        temp_dir=temp_dir,
+        state_dir=state_dir,
+        results_path=results_path,
         slug=slug,
+        marker=_COUNT_RESULT_MARKER,
+        aggregate_pushdown=bool(config.get("source_count_aggregate_pushdown")),
+        count_full_table=bool(config.get("source_count_full_table")),
         hive_scratch_dir=_hive_scratch_dir(config),
         metastore_failure_retries=_int_setting(config, "metastore_failure_retries", 5, 0, 20),
         metastore_socket_timeout=_duration_setting(config, "metastore_socket_timeout", "600s"),
@@ -4693,81 +4794,96 @@ spark.stop()
 
     try:
         with ssh.get_conn() as client:
-            _, cmd_stdout, _ = client.exec_command(f"mkdir -p {temp_dir}", timeout=60)
+            _, cmd_stdout, _ = client.exec_command(
+                f"mkdir -p {shlex.quote(state_dir)}", timeout=60
+            )
             cmd_stdout.channel.recv_exit_status()
 
-            script_path = f"{temp_dir}/collect_source_counts.py"
+            script_path = f"{state_dir}/collect_source_counts.py"
             sftp = client.open_sftp()
-            with sftp.file(script_path, "w") as f:
-                f.write(pyspark_script)
-            with sftp.file(f"{temp_dir}/count_input.json", "w") as f:
-                f.write(json.dumps(inputs))
-            local_utils = (
-                Path(__file__).resolve().parent
-                / "migrator_utils"
-                / "migrations"
-                / "partition_utils.py"
-            )
-            sftp.put(str(local_utils), f"{temp_dir}/partition_utils.py")
-            sftp.close()
+            try:
+                _take(_parse_count_results(_read_remote_text(sftp, results_path)), reused=True)
+                pending = [i for i in inputs if _key(i) not in counted]
+                if pending:
+                    with sftp.file(script_path, "w") as f:
+                        f.write(pyspark_script)
+                    with sftp.file(f"{state_dir}/count_input.json", "w") as f:
+                        f.write(json.dumps(pending))
+                    local_utils = (
+                        Path(__file__).resolve().parent
+                        / "migrator_utils"
+                        / "migrations"
+                        / "partition_utils.py"
+                    )
+                    sftp.put(str(local_utils), f"{state_dir}/partition_utils.py")
+            finally:
+                sftp.close()
 
-            _drv_mem = str(config.get("discovery_driver_memory") or "").strip()
-            _drv_flag = f" --driver-memory {shlex.quote(_drv_mem)}" if _drv_mem else ""
-            _master = shlex.quote(_discovery_master(config))
-
-            cmd = f"""
-cd {temp_dir}
-pyspark --master {_master}{_drv_flag} < {script_path} 2>&1 | tee source_counts_{slug}.log
-"""
-            _, stdout, stderr = client.exec_command(
-                _login_shell(cmd, config.get("cluster_type", "MapR")),
-                timeout=3600,
-                get_pty=True,
-            )
-            output = stdout.read().decode()
-            error_output = stderr.read().decode()
-            exit_code = stdout.channel.recv_exit_status()
-
-            logger.info("=== Source Counts Output ===")
-            logger.info(output[-1000:])
-
-            if exit_code != 0:
-                raise Exception(
-                    f"Source count Spark job failed with exit code {exit_code}\n"
-                    f"Error: {error_output[:1000]}\n"
-                    f"Output: {output[-500:]}"
+            if counted:
+                logger.info(
+                    f"[SourceCounts] Reusing {len(counted)} count(s) from an earlier attempt; "
+                    f"{len(pending)} table(s) left to count"
                 )
 
-            json_start = output.find("===JSON_START===")
-            json_end = output.find("===JSON_END===")
-            if json_start == -1 or json_end == -1:
-                raise Exception(f"Could not find JSON markers in output: {output}")
+            if pending:
+                cmd = f"""
+cd {shlex.quote(state_dir)}
+pyspark{_source_count_spark_flags(config)} < {shlex.quote(script_path)} 2>&1 | tee source_counts_{slug}.log
+"""
+                _, stdout, stderr = client.exec_command(
+                    _login_shell(cmd, config.get("cluster_type", "MapR")),
+                    timeout=_int_setting(config, "source_count_timeout_seconds", 3600, 60, 86400),
+                    get_pty=True,
+                )
+                output = stdout.read().decode()
+                error_output = stderr.read().decode()
+                exit_code = stdout.channel.recv_exit_status()
 
-            counted = json.loads(
-                output[json_start + len("===JSON_START===") : json_end].strip()
-            )
+                logger.info("=== Source Counts Output ===")
+                logger.info(output[-1000:])
+                _take(_parse_count_results(output, _COUNT_RESULT_MARKER), reused=False)
+
+                if exit_code != 0:
+                    raise Exception(
+                        f"Source count Spark job failed with exit code {exit_code}\n"
+                        f"Error: {error_output[:1000]}\n"
+                        f"Output: {output[-500:]}"
+                    )
+                missing = [i for i in pending if _key(i) not in counted]
+                if missing:
+                    raise Exception(
+                        f"Source count job returned no result for {len(missing)} table(s) "
+                        f"(e.g. {missing[0]['source_table']}). Output: {output[-500:]}"
+                    )
     except Exception as e:
         if not is_final_attempt:
             raise
+        # The stdout read may have died mid-job (timeout); the results file still
+        # holds every table that finished before that.
+        try:
+            with ssh.get_conn() as client:
+                sftp = client.open_sftp()
+                try:
+                    _take(_parse_count_results(_read_remote_text(sftp, results_path)), reused=True)
+                finally:
+                    sftp.close()
+        except Exception as read_err:
+            logger.warning(f"[SourceCounts] Could not read {results_path}: {read_err}")
+        unfinished = [t for t in eligible if _key(t) not in counted]
         logger.error(
             f"Final attempt: source counts failed for {src_db}: {e}. "
-            f"Marking {len(eligible)} table(s) FAILED."
+            f"Marking {len(unfinished)} of {len(eligible)} table(s) FAILED."
         )
-        counted = [
-            {
-                "source_table": t["source_table"],
-                "partition_filter": t.get("partition_filter"),
+        for t in unfinished:
+            counted[_key(t)] = {
                 "row_count": None,
                 "full_table_row_count": None,
                 "count_status": "FAILED",
                 "count_error": str(e)[:500],
             }
-            for t in eligible
-        ]
 
-    by_key = {_key(c): c for c in counted}
     for t in eligible:
-        c = by_key.get(_key(t)) or {
+        c = counted.get(_key(t)) or {
             "row_count": None,
             "full_table_row_count": None,
             "count_status": "FAILED",
@@ -4778,6 +4894,14 @@ pyspark --master {_master}{_drv_flag} < {script_path} 2>&1 | tee source_counts_{
         t["full_table_row_count"] = c.get("full_table_row_count")
         t["source_count_status"] = c.get("count_status")
         t["source_count_error"] = c.get("count_error")
+        t["source_count_seconds"] = c.get("count_seconds")
+        logger.info(
+            f"[SourceCounts] {t.get('source_database', src_db)}.{t['source_table']}"
+            f"{' [' + t['partition_filter'] + ']' if t.get('partition_filter') else ''}: "
+            f"status={c.get('count_status')} rows={c.get('row_count')} "
+            f"size_bytes={_size(t)} secs={c.get('count_seconds')} "
+            f"reused={bool(c.get('reused'))}"
+        )
     return table_result
 
 
@@ -4785,11 +4909,7 @@ pyspark --master {_master}{_drv_flag} < {script_path} 2>&1 | tee source_counts_{
 def update_source_counts(table_result: dict, spark) -> dict:
     """Write the post-copy source counts into the tracking table."""
     config = get_config()
-    if (
-        config.get("source_counts_phase") != "post_copy"
-        or not isinstance(table_result, dict)
-        or "tables" not in table_result
-    ):
+    if not isinstance(table_result, dict) or "tables" not in table_result:
         return table_result
 
     tracking_db = config["tracking_database"]
@@ -6782,7 +6902,9 @@ with DAG(
     t_record.operator.trigger_rule = "all_done"
     t_batches = flatten_and_batch(discoveries=t_record)
     t_batches.operator.trigger_rule = "all_done"
-    t_distcp = run_distcp_ssh.partial(
+    t_distcp = run_distcp_ssh.override(
+        pool=distcp_pool(dag_mapr_to_s3.dag_id, "source_to_s3_migration")
+    ).partial(
         cluster_setup=t_cluster, source_task_id="record_discovered_tables"
     ).expand(batch=t_batches)
     t_distcp.operator.trigger_rule = "all_done"

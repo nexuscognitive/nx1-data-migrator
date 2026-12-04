@@ -43,9 +43,12 @@ e.g. via ``spark-submit`` on the cluster::
 
 import argparse
 import logging
+import re
 import sys
 
 logger = logging.getLogger("iceberg_cleanup")
+
+ICEBERG_BACKUP_SUFFIXES = ("_backup_", "__BACKUP__")
 
 
 def is_iceberg_table(spark, full_name: str) -> bool:
@@ -112,7 +115,62 @@ def delete_metadata_folder(spark, location: str) -> bool:
     return True
 
 
-def cleanup_table(spark, full_name: str, dry_run: bool = True) -> dict:
+def _backup_is_safe_to_drop(spark, backup_name: str) -> bool:
+    rows = spark.sql(f"DESCRIBE FORMATTED {backup_name}").collect()
+    table_type = ""
+    purge = False
+    for r in rows:
+        col = (r.col_name or "").strip().rstrip(":").lower()
+        val = (r.data_type or "").strip()
+        if col == "type":
+            table_type = val.upper()
+        elif col.startswith("table properties") and re.search(
+            r"external\.table\.purge\s*=\s*true", val, re.IGNORECASE
+        ):
+            purge = True
+        elif col == "external.table.purge" and val.lower() == "true":
+            purge = True
+    return table_type == "EXTERNAL" and not purge
+
+
+def drop_backups_for_table(spark, full_name: str, dry_run: bool = True) -> list:
+    db, tbl = full_name.split(".", 1)
+    results = []
+    for suffix in ICEBERG_BACKUP_SUFFIXES:
+        backup = f"{db}.{tbl}{suffix}"
+        if not table_exists(spark, backup):
+            continue
+        entry = {"table": backup, "status": None, "error": None}
+        try:
+            if not _backup_is_safe_to_drop(spark, backup):
+                entry["status"] = "SKIPPED_MANAGED_BACKUP"
+                logger.warning(f"[cleanup] {backup}: managed or purge-enabled backup — not dropping")
+            elif dry_run:
+                entry["status"] = "DRY_RUN"
+                logger.info(f"[cleanup] DRY RUN — would DROP (no purge) backup {backup}")
+            else:
+                spark.sql(f"DROP TABLE IF EXISTS {backup}")
+                entry["status"] = "DROPPED"
+                logger.info(f"[cleanup] Dropped backup table (no purge): {backup}")
+        except Exception as e:  # noqa: BLE001
+            entry["status"] = "FAILED"
+            entry["error"] = str(e)[:2000]
+            logger.error(f"[cleanup] {backup}: FAILED — {entry['error']}")
+        results.append(entry)
+    return results
+
+
+def cleanup_table(spark, full_name: str, dry_run: bool = True, drop_backups: bool = False) -> dict:
+    result = _cleanup_live_table(spark, full_name, dry_run=dry_run)
+    result["backup_results"] = []
+    if drop_backups and result["status"] == "FAILED":
+        logger.warning(f"[cleanup] {full_name}: live-table cleanup FAILED — skipping backup drops")
+    elif drop_backups:
+        result["backup_results"] = drop_backups_for_table(spark, full_name, dry_run=dry_run)
+    return result
+
+
+def _cleanup_live_table(spark, full_name: str, dry_run: bool = True) -> dict:
     """Clean up a single Iceberg table: drop (no purge) + remove metadata folder.
 
     Returns a result dict with a ``status`` of:
@@ -166,11 +224,11 @@ def cleanup_table(spark, full_name: str, dry_run: bool = True) -> dict:
     return result
 
 
-def cleanup_tables(spark, tables, dry_run: bool = True) -> list:
+def cleanup_tables(spark, tables, dry_run: bool = True, drop_backups: bool = False) -> list:
     """Run :func:`cleanup_table` for each fully-qualified table name."""
     results = []
     for full_name in tables:
-        results.append(cleanup_table(spark, full_name, dry_run=dry_run))
+        results.append(cleanup_table(spark, full_name, dry_run=dry_run, drop_backups=drop_backups))
     return results
 
 
@@ -221,6 +279,11 @@ def parse_args(argv):
         action="store_true",
         help="Actually drop tables and delete metadata folders (default: dry run)",
     )
+    parser.add_argument(
+        "--drop-backups",
+        action="store_true",
+        help="Also drop {tbl}_backup_ / {tbl}__BACKUP__ tables (external, non-purge only; never PURGE)",
+    )
     return parser.parse_args(argv)
 
 
@@ -245,7 +308,7 @@ def main(argv=None) -> int:
 
     spark = build_spark()
     try:
-        results = cleanup_tables(spark, tables, dry_run=dry_run)
+        results = cleanup_tables(spark, tables, dry_run=dry_run, drop_backups=args.drop_backups)
     finally:
         spark.stop()
 
@@ -253,10 +316,13 @@ def main(argv=None) -> int:
     logger.info("iceberg_cleanup summary")
     for r in results:
         logger.info(f"  {r['table']}: {r['status']}" + (f" — {r['error']}" if r.get("error") else ""))
+        for b in r.get("backup_results", []):
+            logger.info(f"    backup {b['table']}: {b['status']}" + (f" — {b['error']}" if b.get("error") else ""))
     logger.info("=" * 60)
 
     failed = [r for r in results if r["status"] == "FAILED"]
-    return 1 if failed else 0
+    failed_backups = [b for r in results for b in r.get("backup_results", []) if b["status"] == "FAILED"]
+    return 1 if failed or failed_backups else 0
 
 
 if __name__ == "__main__":

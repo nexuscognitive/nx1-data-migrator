@@ -406,6 +406,7 @@ The first token of `error_message` is a reason code, also shown under the status
 | `DESTINATION_EXISTS`              | The destination Iceberg table already exists and could not be replaced.                              | Issue 9 — drop it (metadata-only) and re-run                        |
 | `FORMAT_UNDETECTED_INPLACE`       | Storage format could not be read, so in-place conversion is unsafe.                                  | Issue 8                                                             |
 | `INPLACE_CTAS_BACKUP_CONFLICT`    | `<table>_backup_` already exists and can't be confirmed as this migration's own backup.              | Issue 8                                                             |
+| `INPLACE_STALE_BACKUP`            | Stale `<table>_backup_` / `<table>__BACKUP__` from a previous run blocks `system.migrate`.           | `iceberg_cleanup.py --apply --drop-backups`, then re-run            |
 | `INPLACE_CTAS_SWAP_INCOMPLETE`    | A previous in-place text copy was interrupted between the two renames.                               | Issue 8b                                                            |
 | `INPLACE_CTAS_VERIFY_FAILED`      | The in-place text copy didn't match the source on row count or schema. The original is untouched.    | Issue 8                                                             |
 | `MANAGED_TEXT_INPLACE_UNSUPPORTED`| Text table not confirmed `EXTERNAL` — renaming a managed table would move its data directory.        | Issue 8                                                             |
@@ -1135,7 +1136,7 @@ beeline -u jdbc:hive2://<hs2>:10000 -e "MSCK REPAIR TABLE <db>.<table>;"
 **DAG 2 reason codes** — first token of `error_message`, format `[CODE] detail`:
 
 - _Config / discovery_ (`SKIPPED`): `DATABASE_NOT_FOUND` · `TABLE_NOT_FOUND` · `NO_TABLES_MATCHED_PATTERN`
-- _In-place not possible_ (`SKIPPED`): `ALREADY_ICEBERG` · `SOURCE_IS_VIEW` · `TEXT_FORMAT_INPLACE_UNSUPPORTED` · `MANAGED_TEXT_INPLACE_UNSUPPORTED` · `INPLACE_CTAS_BACKUP_CONFLICT` · `FORMAT_UNDETECTED_INPLACE` · `SOURCE_NOT_V1_TABLE`
+- _In-place not possible_ (`SKIPPED`): `ALREADY_ICEBERG` · `SOURCE_IS_VIEW` · `TEXT_FORMAT_INPLACE_UNSUPPORTED` · `MANAGED_TEXT_INPLACE_UNSUPPORTED` · `INPLACE_CTAS_BACKUP_CONFLICT` · `INPLACE_STALE_BACKUP` · `FORMAT_UNDETECTED_INPLACE` · `SOURCE_NOT_V1_TABLE`
 - _Migration failures_ (`FAILED`): `DATA_PATH_MISSING` · `DESTINATION_EXISTS` · `UNSUPPORTED_SOURCE_FORMAT` · `UNSUPPORTED_DATA_TYPE` · `PERMISSION_DENIED` · `METADATA_READ_ERROR` · `RESOURCE_ERROR` · `CONCURRENT_COMMIT_CONFLICT` · `INPLACE_CTAS_VERIFY_FAILED` · `INPLACE_CTAS_SWAP_INCOMPLETE` · `MIGRATION_ERROR`
 - _Never reached_: `TASK_DID_NOT_PROCESS` · `VALIDATION_ERROR`
 

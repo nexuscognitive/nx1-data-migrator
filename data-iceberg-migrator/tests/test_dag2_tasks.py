@@ -25,6 +25,23 @@ class TestInitIcebergTrackingTables:
         assert 'iceberg_migration_runs' in sql
         assert 'iceberg_migration_table_status' in sql
 
+    def test_adds_columns_newer_versions_write(self, mock_spark):
+        m.init_iceberg_tracking_tables.function(spark=mock_spark)
+        sql = ' '.join(str(c) for c in mock_spark.sql.call_args_list)
+        assert ('ALTER TABLE migration_tracking.iceberg_migration_table_status '
+                'ADD COLUMN empty_partition_names STRING') in sql
+
+    def test_a_column_that_cannot_be_added_fails_the_init_task(self, mock_spark):
+        def _sql(stmt, *a, **kw):
+            if 'ADD COLUMN empty_partition_names' in stmt:
+                raise Exception("CommitFailedException: Cannot commit, metadata changed")
+            return MagicMock()
+
+        mock_spark.sql.side_effect = _sql
+        with patch('migrator_utils.migrations.shared.time.sleep'), \
+                pytest.raises(RuntimeError, match=r'iceberg_migration_table_status.*empty_partition_names'):
+            m.init_iceberg_tracking_tables.function(spark=mock_spark)
+
 
 class TestCreateIcebergMigrationRun:
 
@@ -1232,6 +1249,62 @@ class TestMigrateTablesToIceberg:
         )
         assert 'system.migrate' in ' '.join(
             str(c) for c in mock_spark.sql.call_args_list).lower()
+
+    def _stale_backup_router(self, *, backups=(), live_iceberg=False):
+        base = self._partition_router()
+
+        def router(sql):
+            sl = sql.lower()
+            if 'show tables' in sl:
+                name = sql.split("LIKE '")[1].rstrip("'").strip()
+                df = MagicMock()
+                df.count.return_value = 1 if name in backups else 0
+                return df
+            if 'describe formatted' in sl and live_iceberg and sl.strip().endswith('.transactions'):
+                df = MagicMock()
+                df.collect.return_value = [MagicMock(col_name='Provider', data_type='iceberg')]
+                return df
+            return base(sql)
+        return router
+
+    def test_stale_backup_blocks_inplace_hive_table(self, mock_spark):
+        mock_spark.sql.side_effect = self._stale_backup_router(backups=('transactions_backup_',))
+        result = m.migrate_tables_to_iceberg.function.__wrapped__(
+            discovery=self._make_inplace_discovery(), dag_run_id='dag_test',
+            spark=mock_spark, ti=MagicMock(),
+        )
+        row = result['results'][0]
+        assert row['status'] == 'SKIPPED'
+        assert row['reason_code'] == 'INPLACE_STALE_BACKUP'
+        assert 'iceberg_cleanup.py --apply --drop-backups' in row['error']
+        assert result['_has_failures'] is False
+        assert 'call ' not in ' '.join(str(c) for c in mock_spark.sql.call_args_list).lower()
+
+    def test_stale_double_underscore_backup_blocks(self, mock_spark):
+        mock_spark.sql.side_effect = self._stale_backup_router(backups=('transactions__BACKUP__',))
+        result = m.migrate_tables_to_iceberg.function.__wrapped__(
+            discovery=self._make_inplace_discovery(), dag_run_id='dag_test',
+            spark=mock_spark, ti=MagicMock(),
+        )
+        assert result['results'][0]['reason_code'] == 'INPLACE_STALE_BACKUP'
+
+    def test_already_iceberg_with_backup_is_not_stale_backup(self, mock_spark):
+        mock_spark.sql.side_effect = self._stale_backup_router(
+            backups=('transactions_backup_',), live_iceberg=True)
+        result = m.migrate_tables_to_iceberg.function.__wrapped__(
+            discovery=self._make_inplace_discovery(), dag_run_id='dag_test',
+            spark=mock_spark, ti=MagicMock(),
+        )
+        assert result['results'][0].get('reason_code') != 'INPLACE_STALE_BACKUP'
+
+    def test_no_backup_migrates_as_before(self, mock_spark):
+        mock_spark.sql.side_effect = self._stale_backup_router()
+        result = m.migrate_tables_to_iceberg.function.__wrapped__(
+            discovery=self._make_inplace_discovery(), dag_run_id='dag_test',
+            spark=mock_spark, ti=MagicMock(),
+        )
+        assert result['results'][0].get('reason_code') != 'INPLACE_STALE_BACKUP'
+        assert 'system.migrate' in ' '.join(str(c) for c in mock_spark.sql.call_args_list).lower()
 
     def test_unpartitioned_table_skips_iceberg_partitions_query(self, mock_spark):
         """Unpartitioned tables must NOT query .partitions — Iceberg returns 1 spurious row there."""

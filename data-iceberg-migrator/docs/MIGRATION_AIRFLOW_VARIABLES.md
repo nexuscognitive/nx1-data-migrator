@@ -83,12 +83,17 @@ discovery that doesn't share these knobs; DAG 3 is folder-copy with no discovery
 | Variable                                      | Env                                              | Default    | Values            | Applies to | Description |
 |-----------------------------------------------|--------------------------------------------------|------------|-------------------|------------|-------------|
 | `migration_discovery_max_concurrent` `[parse]` | `MIGRATION_DISCOVERY_MAX_CONCURRENT`             | `3`        | positive int      | 1          | Across-database parallelism. How many mapped `discover_tables_via_spark_ssh` instances run in parallel. Each is a `local[*]` pyspark driver on the edge — edge-RAM-bounded. |
-| `migration_discovery_per_table_parallelism`   | `MIGRATION_DISCOVERY_PER_TABLE_PARALLELISM`      | `8`        | int, clamped `[1,64]` | 1      | Within-one-task threadpool. How many tables walk through DESCRIBE / SHOW PARTITIONS / COUNT concurrently on the same SparkSession. Biggest lever for a single-giant-DB case. |
-| `migration_discovery_spark_master`            | `MIGRATION_DISCOVERY_SPARK_MASTER`               | `local[*]` | Spark master URL  | 1          | Where the discovery pyspark driver runs. Switch to `yarn` to offload scans to the cluster and remove the edge-RAM constraint. |
-| `migration_discovery_driver_memory`           | `MIGRATION_DISCOVERY_DRIVER_MEMORY`              | *(empty)*  | e.g. `4g`         | 1          | `--driver-memory` for the discovery pyspark call. Empty = Spark default. |
-| `migration_source_counts_phase`               | `MIGRATION_SOURCE_COUNTS_PHASE`                  | `discovery` | `discovery` \| `post_copy` \| `skip` | 1 | When the source `COUNT(*)` queries run. `discovery` counts during discovery. `post_copy` skips them in discovery and runs `collect_source_counts_ssh` after copy and table creation. `skip` never counts, so validation reports row counts as "not checked". Invalid values fall back to `discovery`. |
-| `migration_source_count_max_concurrent` `[parse]` | `MIGRATION_SOURCE_COUNT_MAX_CONCURRENT`      | `3`        | positive int      | 1          | Parallelism of the mapped `collect_source_counts_ssh` instances (`post_copy` only). Each is a pyspark driver on the edge. Per-task threadpool size is `migration_discovery_per_table_parallelism`. |
-| `migration_discovery_checkpoint_location`     | `MIGRATION_DISCOVERY_CHECKPOINT_LOCATION`        | *(empty → `{tracking_location}/_discovery_checkpoints`)* | `s3a://` URL or empty | 1 | Where per-table discovery checkpoints are written so retries skip tables already walked. Empty = default under tracking_location. |
+| `migration_discovery_per_table_parallelism`   | `MIGRATION_DISCOVERY_PER_TABLE_PARALLELISM`      | `8`        | int, clamped `[1,64]` | 1      | Within-one-task threadpool. How many tables walk through DESCRIBE / SHOW PARTITIONS concurrently on the same SparkSession, and how many tables `collect_source_counts_ssh` counts at once. Biggest lever for a single-giant-DB case. |
+| `migration_edge_spark_master`                 | `MIGRATION_EDGE_SPARK_MASTER`                    | `local[*]` | Spark master URL  | 1          | Spark master for every pyspark job run on the edge node: discovery and the post-copy source counts. Switch to `yarn` to offload scans to the cluster and remove the edge-RAM constraint; on `yarn` both jobs are submitted to `migration_yarn_queue_name`. Replaces `migration_discovery_spark_master`, which is still read (with a deprecation warning) while this key is unset. |
+| `migration_edge_spark_driver_memory`          | `MIGRATION_EDGE_SPARK_DRIVER_MEMORY`             | `8g`       | e.g. `4g`         | 1          | `--driver-memory` for every edge-node pyspark job (discovery and source counts; the count job reads this same setting and fallback). Set to `1g` to get Spark's own default; an empty value falls back to `8g`. Replaces `migration_discovery_driver_memory`, which is still read (with a deprecation warning) while this key is unset. |
+| `migration_source_count_max_concurrent` `[parse]` | `MIGRATION_SOURCE_COUNT_MAX_CONCURRENT`      | `3`        | positive int      | 1          | Parallelism of the mapped `collect_source_counts_ssh` instances. Source `COUNT(*)` queries always run in this task, after copy and table creation; discovery never counts. Each is a pyspark driver on the edge. Per-task threadpool size is `migration_discovery_per_table_parallelism`. Tables in a batch are counted largest first, and each finished count is saved on the edge node, so a retry only counts the tables still missing. |
+| `migration_source_count_enabled`              | `MIGRATION_SOURCE_COUNT_ENABLED`                 | `true`     | bool              | 1          | `false` skips `collect_source_counts_ssh`: no source `COUNT(*)` runs, the tracking table records phase `skip`, and validation reports row counts as "not checked". Replaces `migration_source_counts_phase`, which is still read (with a deprecation warning) while this key is unset, so `skip` there keeps counts off. |
+| `migration_source_count_num_executors`        | `MIGRATION_SOURCE_COUNT_NUM_EXECUTORS`           | *(empty)*  | positive int      | 1          | `--num-executors` for the count job (YARN). Empty = not passed. |
+| `migration_source_count_executor_cores`       | `MIGRATION_SOURCE_COUNT_EXECUTOR_CORES`          | *(empty)*  | positive int      | 1          | `--executor-cores` for the count job. Empty = not passed. |
+| `migration_source_count_executor_memory`      | `MIGRATION_SOURCE_COUNT_EXECUTOR_MEMORY`         | *(empty)*  | e.g. `8g`         | 1          | `--executor-memory` for the count job. Empty = not passed. |
+| `migration_source_count_timeout_seconds`      | `MIGRATION_SOURCE_COUNT_TIMEOUT_SECONDS`         | `3600`     | int, clamped `[60,86400]` | 1  | SSH timeout for the count job. Counts finished before a timeout are kept. |
+| `migration_source_count_aggregate_pushdown`   | `MIGRATION_SOURCE_COUNT_AGGREGATE_PUSHDOWN`      | `false`    | bool              | 1          | Sets `spark.sql.parquet.aggregatePushdown` and `spark.sql.orc.aggregatePushdown` in the count job, so `COUNT(*)` on Parquet/ORC tables reads file footers instead of rows. Other formats scan as before. Enable only after a sample run shows matching counts. |
+| `migration_source_count_full_table`           | `MIGRATION_SOURCE_COUNT_FULL_TABLE`              | `false`    | bool              | 1          | For a partition-filtered table, also scan the whole table to fill `full_table_row_count`. Off = only the filtered partitions are counted and `full_table_row_count` is NULL. Unfiltered tables are unaffected. |
 | `migration_discovery_checkpoint_location`     | `MIGRATION_DISCOVERY_CHECKPOINT_LOCATION`        | *(empty → `{tracking_location}/_discovery_checkpoints`)* | `s3a://` URL or empty | 1 | Where per-table discovery checkpoints are written so retries skip tables already walked. Empty = default under tracking_location. Deleted at the end of each run. |
 | `migration_metastore_retry_attempts`          | `MIGRATION_METASTORE_RETRY_ATTEMPTS`             | `4`        | int               | 1          | DESCRIBE/SHOW PARTITIONS retries per table on transient HMS failures. |
 | `migration_metastore_retry_backoff_seconds`   | `MIGRATION_METASTORE_RETRY_BACKOFF_SECONDS`      | `15`       | int (seconds)     | 1          | Backoff between HMS retries. Multiplied by attempt number. |
@@ -107,23 +112,34 @@ discovery that doesn't share these knobs; DAG 3 is folder-copy with no discovery
 | `migration_distcp_max_tables_per_batch`          | `MIGRATION_DISTCP_MAX_TABLES_PER_BATCH`         | `25`    | int                              | 1          | Cap on tables packed into one DistCp batch. |
 | `migration_distcp_call_timeout_max_seconds`      | `MIGRATION_DISTCP_CALL_TIMEOUT_MAX_SECONDS`     | `21600` | int (seconds)                    | 1          | Hard ceiling on a single `hadoop distcp` invocation (6h default). |
 
-### 6b. Auto-sizing (DAG 1 and DAG 3, opt-in)
+### 6b. DistCp sizing: the queue budget (DAG 1 and DAG 3)
 
-How these combine into a mapper count and per-mapper bandwidth, with worked examples, is in
+How these combine, the pool that keeps the budget across runs, and examples are in
 [DistCp Performance Tuning](DistCp_Performance_Tuning.md).
 
 | Variable                                         | Env                                             | Default            | Values            | Applies to | Description |
 |--------------------------------------------------|-------------------------------------------------|--------------------|-------------------|------------|-------------|
-| `migration_distcp_enable_auto_sizing`            | `MIGRATION_DISTCP_ENABLE_AUTO_SIZING`           | `false`            | bool              | 1          | Master switch for per-table mapper/bandwidth sizing. When off, every table uses `distcp_default_mappers` + `distcp_default_bandwidth` (pre-auto-sizing behavior). |
-| `migration_distcp_mappers`                       | `MIGRATION_DISTCP_MAPPERS`                      | *(empty = auto)*   | int or empty      | 1          | Force a fixed mapper count (only consulted when auto-sizing is on). Must be set together with `distcp_bandwidth`. |
-| `migration_distcp_bandwidth`                     | `MIGRATION_DISTCP_BANDWIDTH`                    | *(empty = auto)*   | int or empty      | 1          | Force a fixed per-mapper MB/s (only consulted when auto-sizing is on). |
-| `migration_distcp_default_mappers`               | `MIGRATION_DISTCP_DEFAULT_MAPPERS`              | `50`               | int               | 1          | Used when the size probe returns nothing usable, and when auto-sizing is off. |
-| `migration_distcp_default_bandwidth`             | `MIGRATION_DISTCP_DEFAULT_BANDWIDTH`            | `100`              | int (MB/s)        | 1          | Per-mapper bandwidth fallback. |
-| `migration_distcp_target_bytes_per_mapper`       | `MIGRATION_DISTCP_TARGET_BYTES_PER_MAPPER`      | `2147483648` (2 GiB) | int (bytes)     | 1          | Auto-sizing input. Mapper count ≈ `source_bytes / target`. |
-| `migration_distcp_min_mappers`                   | `MIGRATION_DISTCP_MIN_MAPPERS`                  | `1`                | int               | 1          | Floor for auto-sized mapper count. |
-| `migration_distcp_max_mappers`                   | `MIGRATION_DISTCP_MAX_MAPPERS`                  | `100`              | int               | 1          | Ceiling for auto-sized mapper count. |
-| `migration_distcp_target_aggregate_mbps`         | `MIGRATION_DISTCP_TARGET_AGGREGATE_MBPS`        | `2000`             | int (MB/s)        | 1          | Aggregate throughput target the auto-sizer tries to match across all mappers. |
-| `migration_distcp_max_mapper_bandwidth`          | `MIGRATION_DISTCP_MAX_MAPPER_BANDWIDTH`         | `500`              | int (MB/s)        | 1          | Per-mapper ceiling. Prevents a table with few mappers from being asked to sustain multi-GB/s per stream. |
+| `migration_distcp_total_mappers`                 | `MIGRATION_DISTCP_TOTAL_MAPPERS`                | *(unset)*          | positive int      | 1, 3       | Budget: map containers shared by all running DistCp jobs. Set all three budget keys or none. |
+| `migration_distcp_total_bandwidth_mbps`          | `MIGRATION_DISTCP_TOTAL_BANDWIDTH_MBPS`         | *(unset)*          | positive int (MB/s) | 1, 3     | Budget: MB/s shared by all running DistCp mappers. |
+| `migration_distcp_concurrent_jobs` `[parse]`     | `MIGRATION_DISTCP_CONCURRENT_JOBS`              | *(unset)*          | positive int      | 1, 3       | Budget: DistCp jobs at once across all runs of this copy; the size of its pool `migration_distcp_<suffix>`. Every job gets `total_mappers // concurrent_jobs` mappers and the matching bandwidth share. |
+| `migration_distcp_mappers`                       | `MIGRATION_DISTCP_MAPPERS`                      | *(empty)*          | int or empty      | 1, 3       | No budget: with `migration_distcp_bandwidth`, fixes every job's mappers. One without the other fails the run. |
+| `migration_distcp_bandwidth`                     | `MIGRATION_DISTCP_BANDWIDTH`                    | *(empty)*          | int or empty      | 1, 3       | No budget: with `migration_distcp_mappers`, fixes every job's MB/s per mapper. |
+| `migration_distcp_default_mappers`               | `MIGRATION_DISTCP_DEFAULT_MAPPERS`              | `50`               | int               | 1, 3       | No budget and no pair: mappers per job. |
+| `migration_distcp_default_bandwidth`             | `MIGRATION_DISTCP_DEFAULT_BANDWIDTH`            | `100`              | int (MB/s)        | 1, 3       | No budget and no pair: MB/s per mapper. |
+
+**Retired** (a warning is logged if set): `migration_distcp_enable_auto_sizing`,
+`migration_distcp_target_bytes_per_mapper`, `migration_distcp_min_mappers`,
+`migration_distcp_max_mappers`, `migration_distcp_target_aggregate_mbps`,
+`migration_distcp_max_mapper_bandwidth`.
+
+**Pools.** A hand-deployed copy's DistCp tasks run in `migration_distcp_<suffix>` once
+`migration_distcp_concurrent_jobs` is set for it, and in `default_pool` until then. **Create
+the pool before setting the budget** (`airflow pools set migration_distcp_<suffix> <concurrent_jobs> "..."`):
+Airflow 3 never schedules a task whose pool doesn't exist, so the task would wait forever. The
+pool is chosen at parse time, so a budget set after the last parse gets its pool on the next
+parse. The NX1 portal's copy (`_nx1`) always uses `migration_distcp_nx1`, which aiapi manages;
+triggering an `_nx1` DAG by hand from the Airflow UI uses that pool with the plain budget
+Variables.
 
 ### 6c. Low-level knobs (DAG 1 and DAG 3)
 
@@ -135,7 +151,7 @@ How these combine into a mapper count and per-mapper bandwidth, with worked exam
 | `migration_distcp_client_java_opts`              | `MIGRATION_DISTCP_CLIENT_JAVA_OPTS`             | *(empty)*  | JVM opts string            | 1, 3       | Extra JVM opts for the DistCp client (the submitter). |
 | `migration_distcp_extra_hadoop_opts`             | `MIGRATION_DISTCP_EXTRA_HADOOP_OPTS`            | *(empty)*  | `-D key=val` string        | 1          | Pass-through extra `-D` flags. |
 | `migration_distcp_preserve_delete`               | `MIGRATION_DISTCP_PRESERVE_DELETE`              | `true`     | bool                       | 1, 3       | Pass DistCp `-delete` on `-update` runs. Set `false` for append-only semantics. |
-| `migration_distcp_queue_name`                    | `MIGRATION_DISTCP_QUEUE_NAME`                   | *(empty)*  | string                     | 1          | YARN queue for the DistCp job (`-Dmapreduce.job.queuename`). Empty = cluster default queue. |
+| `migration_yarn_queue_name`                      | `MIGRATION_YARN_QUEUE_NAME`                     | *(empty)*  | string                     | 1          | The one YARN queue for the migration: DistCp (`-Dmapreduce.job.queuename`), and discovery and source counts (`--queue`) when `migration_edge_spark_master` is `yarn`. Empty = cluster default queue. Letters, digits, `.`, `-` and `_` only (up to 255); anything else fails the run's config check. Replaces `migration_distcp_queue_name` for hand-launched runs; that key is still read (with a deprecation warning) while this one is unset. Portal runs keep using the portal's `nx1_migration_distcp_queue_name` and never read this key. |
 | `migration_distcp_skip_crc`                      | `MIGRATION_DISTCP_SKIP_CRC`                     | `true`     | bool                       | 1          | Pass DistCp `-skipcrccheck` after `-update`. Needed for HDFS/MapR-FS to S3 copies, where checksums are not comparable. Empty = `true`. |
 | `migration_distcp_checkpoint_location`           | `MIGRATION_DISTCP_CHECKPOINT_LOCATION`          | *(empty → `{tracking_location}/_distcp_checkpoints`)* | `s3a://` URL or empty | 1 | Where per-DistCp-item checkpoints land. Deleted at the end of each run. |
 
@@ -199,6 +215,7 @@ How these combine into a mapper count and per-mapper bandwidth, with worked exam
 | Variable                 | Env                     | Default           | Values              | Applies to | Description |
 |--------------------------|-------------------------|-------------------|---------------------|------------|-------------|
 | `migration_dag_owner` `[parse]` | `MIGRATION_DAG_OWNER`   | `data-migration`  | single Unix username (no commas) | All | Owner shown in Airflow AND the task pod's `HADOOP_USER_NAME` / `SPARK_USER` via the `pod_mutation_hook`. This is the principal Ranger authorizes for direct S3/HDFS access. Blank or comma-bearing values fall through to the literal injected by `deploy.py --owner`. **Not run-scoped**: one value per DAG, refreshed each parse. |
+| `migration_task_retries` `[parse]` | `MIGRATION_TASK_RETRIES` | `1` | int 0–10 | All | Retries per task after the first attempt, so the default `1` means 2 attempts. `0` disables retries. Negative or non-integer values are ignored and the next source is used; values above 10 are capped at 10. |
 
 ---
 
@@ -209,8 +226,10 @@ scheduler parse loop (~30s). Kept small and explicit — adding a new one is a
 deliberate decision (guarded by `test_parse_path_variable_reads_are_in_the_allowlist`).
 
 - `migration_dag_owner` — All DAGs
+- `migration_task_retries` — All DAGs
 - `migration_discovery_max_concurrent` — DAG 1
 - `migration_distcp_copy_max_concurrent` — DAG 1
+- `migration_distcp_concurrent_jobs` — DAG 1 and DAG 3 of a hand-deployed copy (chooses its pool)
 
 A failure reading any of these (bad int, DB blip, non-positive) silently falls
 through to env/default — a bad Variable can never drop the DAG from Airflow.
@@ -234,9 +253,9 @@ HMS clients) and/or raise `migration_metastore_retry_attempts`.
 **DistCp jobs queueing in YARN?**
 → lower `migration_distcp_copy_max_concurrent`, or widen the YARN queue.
 
-**Small tables copied with 50 mappers each, or large tables copying slowly?**
-→ auto-sizing is off by default; set `migration_distcp_enable_auto_sizing=true` and keep
-`migration_distcp_mappers`/`migration_distcp_bandwidth` empty. See
+**DistCp overloading the queue, or each job too small or too large?**
+→ set a queue budget (`migration_distcp_total_mappers`, `migration_distcp_total_bandwidth_mbps`,
+`migration_distcp_concurrent_jobs`) and create the copy's pool first. See
 [DistCp Performance Tuning](DistCp_Performance_Tuning.md).
 
 **Want to migrate append-only (preserve dest files on source deletes)?**
