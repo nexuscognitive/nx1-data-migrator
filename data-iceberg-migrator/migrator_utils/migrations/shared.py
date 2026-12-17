@@ -188,7 +188,9 @@ __all__ = [
     "distcp_budget",
     "distcp_pool",
     "distcp_job_size",
+    "distcp_ignore_flag",
     "distcp_sizing_mode",
+    "warn_ignored_distcp_failures",
     "effective_source_metrics",
     "estimate_distcp_cost",
     "execute_with_iceberg_retry",
@@ -890,6 +892,11 @@ def get_config() -> dict:
         'distcp_skip_crc': (
             str(_var('migration_distcp_skip_crc', 'MIGRATION_DISTCP_SKIP_CRC', 'true') or '').strip().lower() or 'true'
         ) in ('1', 'true', 'yes', 'y', 'on'),
+        # DistCp -i: a file that fails to copy no longer fails the job. Optional;
+        # unset or empty means off.
+        'distcp_ignore_failures': str(
+            _var('migration_distcp_ignore_failures', 'MIGRATION_DISTCP_IGNORE_FAILURES', 'false')
+        ).strip().lower() in _TRUE_VALUES,
         'distcp_preserve_delete': str(
             _var(
                 'migration_distcp_preserve_delete',
@@ -1666,6 +1673,27 @@ def distcp_jvm_opts(config: dict) -> str:
         opts += f" {extra}"
 
     return opts
+
+
+def distcp_ignore_flag(config: dict) -> str:
+    """' -i' when migration_distcp_ignore_failures is on, else ''."""
+    return ' -i' if config.get('distcp_ignore_failures') else ''
+
+
+_DISTCP_FAILED_FILES_RE = re.compile(
+    r'(?:Files Failed|Number of files failed)\s*=\s*([\d,]+)', re.IGNORECASE
+)
+
+
+def warn_ignored_distcp_failures(output: str, label: str) -> int:
+    """Log and return the failed-file count DistCp reported, summed over all jobs in `output`."""
+    failed = sum(int(n.replace(',', '')) for n in _DISTCP_FAILED_FILES_RE.findall(output or ''))
+    if failed:
+        logger.warning(
+            f"[DistCp] {label}: {failed} file(s) failed to copy and were ignored "
+            f"(migration_distcp_ignore_failures). Check the DistCp log and run again to catch up."
+        )
+    return failed
 
 
 def build_s3_opts(dest_bucket_url: str, config: dict, dest_endpoint: str = '') -> str:
