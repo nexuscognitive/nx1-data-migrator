@@ -139,21 +139,43 @@ def _has_orphan_metadata(spark, location: str) -> bool:
     )
 
 
+def _quote_identifier(name: str) -> str:
+    return "`" + name.replace("`", "``") + "`"
+
+
 def _find_shared_iceberg_table(spark, full_name: str, location: str) -> str | None:
     db, tbl = full_name.split(".", 1)
     wanted = location.rstrip("/")
+    like_pattern = tbl.replace("'", "\\'")
+    skipped = []
     for row in spark.sql("SHOW DATABASES").collect():
-        other_db = row[0]
+        other_db = str(row[0] or "").strip()
+        if not other_db:
+            continue
         other = f"{other_db}.{tbl}"
         if other == full_name:
             continue
-        if not spark.sql(f"SHOW TABLES IN {other_db} LIKE '{tbl}'").collect():
-            continue
-        if not is_iceberg_table(spark, other):
-            continue
-        other_loc = get_table_location(spark, other)
-        if other_loc and other_loc.rstrip("/") == wanted:
-            return other
+        try:
+            quoted_db = _quote_identifier(other_db)
+            if not spark.sql(f"SHOW TABLES IN {quoted_db} LIKE '{like_pattern}'").collect():
+                continue
+            quoted_other = f"{quoted_db}.{_quote_identifier(tbl)}"
+            if not is_iceberg_table(spark, quoted_other):
+                continue
+            other_loc = get_table_location(spark, quoted_other)
+            if other_loc and other_loc.rstrip("/") == wanted:
+                return other
+        except Exception as e:  # noqa: BLE001
+            skipped.append(other_db)
+            logger.warning(
+                f"[cleanup] {full_name}: shared-location check skipped database "
+                f"{other_db}: {str(e)[:200]}"
+            )
+    if skipped:
+        logger.warning(
+            f"[cleanup] {full_name}: shared-location check could not cover databases: "
+            f"{', '.join(skipped)}"
+        )
     return None
 
 

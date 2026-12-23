@@ -229,18 +229,20 @@ class TestCleanupTables:
         assert all(r["status"] == "DRY_RUN" for r in results)
 
 
-def _orphan_router(sql_calls, tables, databases=("db",)):
+def _orphan_router(sql_calls, tables, databases=("db",), show_tables_raises=()):
     def router(sql):
         sql_calls.append(sql)
         s = sql.strip()
         up = s.upper()
         df = MagicMock()
-        name = s.split()[-1]
+        name = s.split()[-1].replace("`", "")
         if up.startswith("SHOW DATABASES"):
             df.collect.return_value = [(d,) for d in databases]
         elif up.startswith("SHOW TABLES IN"):
-            db = s.split()[3]
+            db = s.split()[3].strip("`")
             tbl = s.split("'")[1]
+            if db in show_tables_raises:
+                raise Exception("Missing database in namespace: " + db)
             df.collect.return_value = [(db, tbl, False)] if f"{db}.{tbl}" in tables else []
         elif up.startswith("DESCRIBE FORMATTED"):
             if name not in tables:
@@ -354,3 +356,43 @@ class TestRemoveOrphanMetadata:
     def test_parse_args_accepts_flag(self):
         assert ic.parse_args(["--tables", "db.t", "--remove-orphan-metadata"]).remove_orphan_metadata
         assert not ic.parse_args(["--tables", "db.t"]).remove_orphan_metadata
+
+
+class TestSharedLocationRobustness:
+
+    def test_empty_database_name_skipped(self, mock_spark):
+        calls = []
+        _set_metadata_files(mock_spark)
+        mock_spark.sql.side_effect = _orphan_router(calls, HIVE, databases=("db", "", "  "))
+        r = ic.cleanup_table(mock_spark, "db.tbl", dry_run=True, remove_orphan_metadata=True)
+        assert r["status"] == "DRY_RUN"
+        assert not [c for c in calls if c.startswith("SHOW TABLES")]
+
+    def test_failing_database_skipped_and_table_still_dry_run(self, mock_spark):
+        _set_metadata_files(mock_spark)
+        mock_spark.sql.side_effect = _orphan_router(
+            [], HIVE, databases=("db", "bad"), show_tables_raises=("bad",)
+        )
+        r = ic.cleanup_table(mock_spark, "db.tbl", dry_run=True, remove_orphan_metadata=True)
+        assert r["status"] == "DRY_RUN"
+        assert r["error"] is None
+
+    def test_shared_table_detected_after_earlier_database_raised(self, mock_spark):
+        fs = _set_metadata_files(mock_spark)
+        tables = {**HIVE, "db3.tbl": ("iceberg", "s3a://bucket/db/tbl")}
+        mock_spark.sql.side_effect = _orphan_router(
+            [], tables, databases=("db", "bad", "db3"), show_tables_raises=("bad",)
+        )
+        r = ic.cleanup_table(mock_spark, "db.tbl", dry_run=False, remove_orphan_metadata=True)
+        assert r["status"] == "SKIPPED_SHARED_LOCATION"
+        assert r["error"] == "db3.tbl"
+        assert not fs.delete.called
+
+    def test_identifiers_are_backtick_quoted(self, mock_spark):
+        calls = []
+        _set_metadata_files(mock_spark)
+        tables = {**HIVE, "we`ird.tbl": ("iceberg", "s3a://bucket/other")}
+        mock_spark.sql.side_effect = _orphan_router(calls, tables, databases=("db", "we`ird"))
+        ic.cleanup_table(mock_spark, "db.tbl", dry_run=True, remove_orphan_metadata=True)
+        assert any(c.startswith("SHOW TABLES IN `we``ird` LIKE") for c in calls)
+        assert not any(c.startswith("SHOW TABLES IN `db`") for c in calls)
