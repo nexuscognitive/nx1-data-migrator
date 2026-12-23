@@ -48,6 +48,7 @@ from migrator_utils.migrations.shared import (
     build_s3_opts,
     cluster_login,
     distcp_batching_mode,
+    distcp_ignore_flag,
     distcp_job_size,
     distcp_jvm_opts,
     distcp_pool,
@@ -68,6 +69,7 @@ from migrator_utils.migrations.shared import (
     sql_quote,
     track_duration,
     validate_bucket_endpoint_pairs,
+    warn_ignored_distcp_failures,
 )
 
 _dag_stem = Path(__file__).stem
@@ -2832,6 +2834,12 @@ def run_distcp_ssh(
     # command is byte-identical to the pre-branch hardcoded -strategy dynamic.
     strategy = shlex.quote(config["distcp_strategy"])
     crc_flag = " -skipcrccheck" if config.get("distcp_skip_crc", True) else ""
+    ignore_flag = distcp_ignore_flag(config)
+    if ignore_flag:
+        logger.warning(
+            "[DistCp] migration_distcp_ignore_failures is on: files that fail to copy "
+            "will not fail the table"
+        )
     client_java_opts = str(config.get("distcp_client_java_opts") or "").strip()
     client_opts_export = (
         f"export HADOOP_CLIENT_OPTS={shlex.quote(client_java_opts)}\n"
@@ -3214,7 +3222,7 @@ def run_distcp_ssh(
                     distcp_calls += f"""
 echo "=== Copying partition: {src_part} -> {dst_part} ==="
 if deadline_ok; then
-run_distcp_with_retry {part_timeout} hadoop distcp{s3_opts}{jvm_opts} -update{crc_flag} -delete -m {part_mappers} -bandwidth {part_bandwidth} -strategy {strategy} \\
+run_distcp_with_retry {part_timeout} hadoop distcp{s3_opts}{jvm_opts} -update{crc_flag}{ignore_flag} -delete -m {part_mappers} -bandwidth {part_bandwidth} -strategy {strategy} \\
     -log {distcp_log_dir}/distcp_{tbl}_part{part_idx}.log \\
     "{src_part}" "{dst_part}"
 else
@@ -3353,7 +3361,7 @@ echo "=== Creating empty partition directories ==="
 
 echo "=== Running distcp using source path list (delete disabled) ==="
 set +e
-DISTCP_OUTPUT=$(run_distcp_with_retry {call_timeout} hadoop distcp{s3_opts}{jvm_opts} -update{crc_flag} -m {mappers} -bandwidth {bandwidth} -strategy {strategy} \\
+DISTCP_OUTPUT=$(run_distcp_with_retry {call_timeout} hadoop distcp{s3_opts}{jvm_opts} -update{crc_flag}{ignore_flag} -m {mappers} -bandwidth {bandwidth} -strategy {strategy} \\
     -log {distcp_log_dir}/distcp_{tbl}.log -f "$PATHLIST" "{s3_loc}" 2>&1)
 DISTCP_EXIT=$?
 set -e
@@ -3407,7 +3415,7 @@ S3_TOTAL_SIZE_BEFORE=$(echo "$S3_BEFORE" | grep "^S3_TOTAL_SIZE=" | cut -d'=' -f
 
 echo "=== Running distcp ==="
 set +e
-DISTCP_OUTPUT=$(run_distcp_with_retry {call_timeout} hadoop distcp{s3_opts}{jvm_opts} -update{crc_flag} -delete -m {mappers} -bandwidth {bandwidth} -strategy {strategy} \\
+DISTCP_OUTPUT=$(run_distcp_with_retry {call_timeout} hadoop distcp{s3_opts}{jvm_opts} -update{crc_flag}{ignore_flag} -delete -m {mappers} -bandwidth {bandwidth} -strategy {strategy} \\
     -log {distcp_log_dir}/distcp_{tbl}.log "{source_loc}" "{s3_loc}" 2>&1)
 DISTCP_EXIT=$?
 set -e
@@ -3472,6 +3480,8 @@ exit 0
                     logger.info(error_output)
 
                 combined_output = output + "\n" + error_output
+                if ignore_flag:
+                    warn_ignored_distcp_failures(combined_output, f"{src_db}.{tbl}")
 
                 # Extract all YARN application IDs (ordered)
                 yarn_application_ids = re.findall(

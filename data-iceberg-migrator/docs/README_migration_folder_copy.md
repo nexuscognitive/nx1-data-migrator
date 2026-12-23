@@ -99,6 +99,7 @@ Folders copied with deleting enabled are never split, because a deletion can onl
 ## 5. Copy and validation behavior
 
 - **Incremental by default.** DistCp runs with `-update`. Running the DAG again on the same folders copies only new or changed files, so it is safe to re-run.
+- **Ignoring failed files (optional).** Off by default. Set the Airflow Variable `migration_distcp_ignore_failures` to `true` to run DistCp with `-i`, for example when ETL jobs write to the folder during the copy. DistCp can then succeed even if some files fail. Validation is unchanged, so missing or mismatched files still show as `VALIDATION_FAILED`; run the DAG again to catch up.
 - **Sizing.** The number of mappers and the bandwidth per mapper are set from the size of each source folder. If the size cannot be read, the configured defaults are used.
 - **Validation.** After the copy, the S3 destination is counted again. A folder is `VALIDATED` only when the destination exists, the file count matches the source exactly, and the size is within 1% of the source.
 - **Missing or empty sources.** A missing source folder is reported as `SOURCE_NOT_FOUND` and an empty one as `EMPTY_SOURCE`. Neither is a failure. An empty source still gets an empty prefix in S3.

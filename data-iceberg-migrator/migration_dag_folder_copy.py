@@ -43,6 +43,7 @@ from migrator_utils.migrations.shared import (
     _login_shell,
     build_s3_opts,
     cluster_login,
+    distcp_ignore_flag,
     distcp_job_size,
     distcp_jvm_opts,
     distcp_pool,
@@ -55,6 +56,7 @@ from migrator_utils.migrations.shared import (
     permanent_fail,
     resolve_task_retries,
     sql_quote,
+    warn_ignored_distcp_failures,
 )
 
 _dag_stem = Path(__file__).stem
@@ -1040,6 +1042,13 @@ def run_folder_distcp_ssh(folder_config: dict, cluster_setup: dict = None, **con
     if config.get('distcp_preserve_delete') is True and _allow_delete(config) and not shallow:
         delete_flag = ' -delete'
 
+    ignore_flag = distcp_ignore_flag(config)
+    if ignore_flag:
+        logger.warning(
+            "[FolderCopy] migration_distcp_ignore_failures is on: files that fail to copy "
+            "will not fail DistCp (validation still checks counts and sizes)"
+        )
+
     s3_opts = build_s3_opts(dest_bucket, config, dest_endpoint)
 
     dest_count_snippet = _listing_snippet(
@@ -1153,7 +1162,7 @@ fi
 
 echo "=== Running distcp ==="
 phase_start distcp
-DISTCP_OUTPUT=$(hadoop distcp{s3_opts}{jvm_opts} -update{delete_flag} -m {mappers} -bandwidth {bandwidth} -strategy {strategy} \\
+DISTCP_OUTPUT=$(hadoop distcp{s3_opts}{jvm_opts} -update{ignore_flag}{delete_flag} -m {mappers} -bandwidth {bandwidth} -strategy {strategy} \\
     -log {distcp_log_dir}/distcp_{log_name}.log {distcp_sources} "{distcp_target}" 2>&1)
 DISTCP_EXIT=$?
 phase_end distcp
@@ -1209,6 +1218,8 @@ exit 0
                 logger.info(error_output)
 
             combined_output = output + "\n" + error_output
+            if ignore_flag:
+                warn_ignored_distcp_failures(combined_output, source_path)
             yarn_application_ids = re.findall(r"application_\d+_\d+", combined_output)
             yarn_application_ids = list(dict.fromkeys(yarn_application_ids))
             yarn_application_id = yarn_application_ids[-1] if yarn_application_ids else None
