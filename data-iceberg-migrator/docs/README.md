@@ -2250,6 +2250,35 @@ spark-submit iceberg_cleanup.py --database db1 --tables tbl_a,tbl_b --apply
 | `SKIPPED_NOT_FOUND`   | Table does not exist                              |
 | `FAILED`              | An error occurred (data untouched)                |
 
+With `--remove-orphan-metadata` (below), Hive tables can also report
+`CLEANED_ORPHAN_METADATA`, `SKIPPED_NO_ORPHAN_METADATA` or `SKIPPED_SHARED_LOCATION`.
+
+##### `--remove-orphan-metadata`
+
+Off by default. Covers an in-place Iceberg table that was dropped manually
+(`DROP TABLE` without PURGE) and recreated by DAG 1 as a Hive table on the same S3
+location: the old Iceberg `metadata/` folder stays inside the table location, and
+DAG 2's pre-migration `SELECT COUNT(*)` then reads `metadata/*.metadata.json` and
+`*.avro` as Parquet and fails (`UNSUPPORTED_SOURCE_FORMAT`).
+
+For a table that exists and is **not** Iceberg, the flag:
+
+1. resolves the location (unknown → `FAILED`);
+2. checks `<location>/metadata` for a `*.metadata.json` file — none →
+   `SKIPPED_NO_ORPHAN_METADATA`, nothing deleted;
+3. looks for a same-named table in any other database that is Iceberg at the same
+   location — found → `SKIPPED_SHARED_LOCATION` (the other table is named in the
+   summary), nothing deleted;
+4. dry run → `DRY_RUN`; with `--apply` → deletes only `<location>/metadata`
+   (`CLEANED_ORPHAN_METADATA`). The Hive table is never dropped and data files are kept.
+
+```bash
+spark-submit iceberg_cleanup.py --database db1 --tables tbl_a,tbl_b --remove-orphan-metadata          # dry run
+spark-submit iceberg_cleanup.py --database db1 --tables tbl_a,tbl_b --remove-orphan-metadata --apply
+```
+
+It combines with `--drop-backups`. Iceberg tables are cleaned exactly as without the flag.
+
 ##### `--drop-backups`
 
 Off by default. For each table in `--tables` it also looks for `{tbl}_backup_` and

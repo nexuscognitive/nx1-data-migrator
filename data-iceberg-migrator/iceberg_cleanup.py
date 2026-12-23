@@ -23,7 +23,13 @@ table keeps its name and DAG 1 recreate is already safe.
 
 SAFETY
 ------
-- Only tables that are actually Iceberg are touched; Hive tables are skipped.
+- Only tables that are actually Iceberg are touched; Hive tables are skipped,
+  unless ``--remove-orphan-metadata`` is given (see below).
+- ``--remove-orphan-metadata`` (opt-in): for a table that is now a Hive table but
+  still has a leftover Iceberg ``metadata/`` folder (containing ``*.metadata.json``)
+  under its location, deletes ONLY that ``metadata/`` folder. The Hive table and its
+  data files are never dropped or touched. Skipped if another Iceberg table with the
+  same name in a different database points at the same location.
 - ``DROP TABLE`` is metadata-only (**no PURGE**) — data files are kept.
 - Only the ``metadata/`` folder is deleted; partition data directories are left
   intact. **The data referenced by the table remains on S3.**
@@ -39,6 +45,10 @@ e.g. via ``spark-submit`` on the cluster::
 
     # convenience: prefix a bare table list with a single database
     spark-submit iceberg_cleanup.py --database db1 --tables tbl_a,tbl_b --apply
+
+    # leftover Iceberg metadata/ under a table that is now a Hive table
+    spark-submit iceberg_cleanup.py --database db1 --tables tbl_a,tbl_b --remove-orphan-metadata          # dry run
+    spark-submit iceberg_cleanup.py --database db1 --tables tbl_a,tbl_b --remove-orphan-metadata --apply
 """
 
 import argparse
@@ -115,6 +125,103 @@ def delete_metadata_folder(spark, location: str) -> bool:
     return True
 
 
+def _has_orphan_metadata(spark, location: str) -> bool:
+    metadata_path = location.rstrip("/") + "/metadata"
+    jvm = spark._jvm
+    fs = jvm.org.apache.hadoop.fs.FileSystem.get(
+        jvm.java.net.URI(location), spark._jsc.hadoopConfiguration()
+    )
+    path = jvm.org.apache.hadoop.fs.Path(metadata_path)
+    if not fs.exists(path):
+        return False
+    return any(
+        str(st.getPath().getName()).endswith(".metadata.json") for st in fs.listStatus(path)
+    )
+
+
+def _quote_identifier(name: str) -> str:
+    return "`" + name.replace("`", "``") + "`"
+
+
+def _find_shared_iceberg_table(spark, full_name: str, location: str) -> str | None:
+    db, tbl = full_name.split(".", 1)
+    wanted = location.rstrip("/")
+    like_pattern = tbl.replace("'", "\\'")
+    skipped = []
+    for row in spark.sql("SHOW DATABASES").collect():
+        other_db = str(row[0] or "").strip()
+        if not other_db:
+            continue
+        other = f"{other_db}.{tbl}"
+        if other == full_name:
+            continue
+        try:
+            quoted_db = f"spark_catalog.{_quote_identifier(other_db)}"
+            if not spark.sql(f"SHOW TABLES IN {quoted_db} LIKE '{like_pattern}'").collect():
+                continue
+            quoted_other = f"{quoted_db}.{_quote_identifier(tbl)}"
+            if not is_iceberg_table(spark, quoted_other):
+                continue
+            other_loc = get_table_location(spark, quoted_other)
+            if other_loc and other_loc.rstrip("/") == wanted:
+                return other
+        except Exception as e:  # noqa: BLE001
+            skipped.append(other_db)
+            logger.warning(
+                f"[cleanup] {full_name}: shared-location check skipped database "
+                f"{other_db}: {str(e)[:200]}"
+            )
+    if skipped:
+        logger.warning(
+            f"[cleanup] {full_name}: shared-location check could not cover databases: "
+            f"{', '.join(skipped)}"
+        )
+    return None
+
+
+def _cleanup_orphan_metadata(spark, full_name: str, result: dict, dry_run: bool) -> dict:
+    try:
+        location = get_table_location(spark, full_name)
+        result["location"] = location
+        if not location:
+            result["status"] = "FAILED"
+            result["error"] = f"Could not resolve location for {full_name}"
+            logger.error(f"[cleanup] {full_name}: FAILED — {result['error']}")
+            return result
+
+        if not _has_orphan_metadata(spark, location):
+            result["status"] = "SKIPPED_NO_ORPHAN_METADATA"
+            logger.info(f"[cleanup] {full_name}: no *.metadata.json under {location}/metadata — nothing to clean")
+            return result
+
+        shared = _find_shared_iceberg_table(spark, full_name, location)
+        if shared:
+            result["status"] = "SKIPPED_SHARED_LOCATION"
+            result["error"] = shared
+            logger.warning(
+                f"[cleanup] {full_name}: Iceberg table {shared} shares location {location} — not deleting metadata"
+            )
+            return result
+
+        metadata_path = location.rstrip("/") + "/metadata"
+        if dry_run:
+            result["status"] = "DRY_RUN"
+            logger.info(
+                f"[cleanup] DRY RUN — would delete {metadata_path}; the Hive table "
+                f"{full_name} and its data files are kept"
+            )
+            return result
+
+        delete_metadata_folder(spark, location)
+        result["status"] = "CLEANED_ORPHAN_METADATA"
+        logger.info(f"[cleanup] {full_name}: removed orphan Iceberg metadata at {metadata_path}")
+    except Exception as e:  # noqa: BLE001
+        result["status"] = "FAILED"
+        result["error"] = str(e)[:2000]
+        logger.error(f"[cleanup] {full_name}: FAILED — {result['error']}")
+    return result
+
+
 def _backup_is_safe_to_drop(spark, backup_name: str) -> bool:
     rows = spark.sql(f"DESCRIBE FORMATTED {backup_name}").collect()
     table_type = ""
@@ -158,8 +265,16 @@ def drop_backups_for_table(spark, full_name: str, dry_run: bool = True) -> list:
     return results
 
 
-def cleanup_table(spark, full_name: str, dry_run: bool = True, drop_backups: bool = False) -> dict:
-    result = _cleanup_live_table(spark, full_name, dry_run=dry_run)
+def cleanup_table(
+    spark,
+    full_name: str,
+    dry_run: bool = True,
+    drop_backups: bool = False,
+    remove_orphan_metadata: bool = False,
+) -> dict:
+    result = _cleanup_live_table(
+        spark, full_name, dry_run=dry_run, remove_orphan_metadata=remove_orphan_metadata
+    )
     result["backup_results"] = []
     if drop_backups and result["status"] == "FAILED":
         logger.warning(f"[cleanup] {full_name}: live-table cleanup FAILED — skipping backup drops")
@@ -168,7 +283,9 @@ def cleanup_table(spark, full_name: str, dry_run: bool = True, drop_backups: boo
     return result
 
 
-def _cleanup_live_table(spark, full_name: str, dry_run: bool = True) -> dict:
+def _cleanup_live_table(
+    spark, full_name: str, dry_run: bool = True, remove_orphan_metadata: bool = False
+) -> dict:
     """Clean up a single Iceberg table: drop (no purge) + remove metadata folder.
 
     Returns a result dict with a ``status`` of:
@@ -177,6 +294,10 @@ def _cleanup_live_table(spark, full_name: str, dry_run: bool = True) -> dict:
       - ``DRY_RUN``              — would be cleaned (no changes made)
       - ``CLEANED``              — dropped (no purge) and metadata folder removed
       - ``FAILED``               — an error occurred
+
+    With ``remove_orphan_metadata``, a non-Iceberg table instead yields
+    ``SKIPPED_NO_ORPHAN_METADATA``, ``SKIPPED_SHARED_LOCATION``, ``DRY_RUN``,
+    ``CLEANED_ORPHAN_METADATA`` or ``FAILED``.
     """
     result = {"table": full_name, "status": None, "location": None, "error": None}
 
@@ -186,6 +307,8 @@ def _cleanup_live_table(spark, full_name: str, dry_run: bool = True) -> dict:
         return result
 
     if not is_iceberg_table(spark, full_name):
+        if remove_orphan_metadata:
+            return _cleanup_orphan_metadata(spark, full_name, result, dry_run)
         result["status"] = "SKIPPED_NOT_ICEBERG"
         logger.info(f"[cleanup] {full_name}: not an Iceberg table — skipping (nothing to clean)")
         return result
@@ -222,11 +345,21 @@ def _cleanup_live_table(spark, full_name: str, dry_run: bool = True) -> dict:
     return result
 
 
-def cleanup_tables(spark, tables, dry_run: bool = True, drop_backups: bool = False) -> list:
+def cleanup_tables(
+    spark, tables, dry_run: bool = True, drop_backups: bool = False, remove_orphan_metadata: bool = False
+) -> list:
     """Run :func:`cleanup_table` for each fully-qualified table name."""
     results = []
     for full_name in tables:
-        results.append(cleanup_table(spark, full_name, dry_run=dry_run, drop_backups=drop_backups))
+        results.append(
+            cleanup_table(
+                spark,
+                full_name,
+                dry_run=dry_run,
+                drop_backups=drop_backups,
+                remove_orphan_metadata=remove_orphan_metadata,
+            )
+        )
     return results
 
 
@@ -282,6 +415,16 @@ def parse_args(argv):
         action="store_true",
         help="Also drop {tbl}_backup_ / {tbl}__BACKUP__ tables (external, non-purge only; never PURGE)",
     )
+    parser.add_argument(
+        "--remove-orphan-metadata",
+        action="store_true",
+        help=(
+            "For tables that are now Hive (not Iceberg) but still have a leftover Iceberg "
+            "metadata/ folder (*.metadata.json) under their location, delete only that "
+            "metadata/ folder. The Hive table and data files are kept. Skipped if another "
+            "Iceberg table of the same name shares the location"
+        ),
+    )
     return parser.parse_args(argv)
 
 
@@ -306,7 +449,13 @@ def main(argv=None) -> int:
 
     spark = build_spark()
     try:
-        results = cleanup_tables(spark, tables, dry_run=dry_run, drop_backups=args.drop_backups)
+        results = cleanup_tables(
+            spark,
+            tables,
+            dry_run=dry_run,
+            drop_backups=args.drop_backups,
+            remove_orphan_metadata=args.remove_orphan_metadata,
+        )
     finally:
         spark.stop()
 
