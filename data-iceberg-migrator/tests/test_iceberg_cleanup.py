@@ -235,11 +235,11 @@ def _orphan_router(sql_calls, tables, databases=("db",), show_tables_raises=()):
         s = sql.strip()
         up = s.upper()
         df = MagicMock()
-        name = s.split()[-1].replace("`", "")
+        name = s.split()[-1].replace("`", "").replace("spark_catalog.", "")
         if up.startswith("SHOW DATABASES"):
             df.collect.return_value = [(d,) for d in databases]
         elif up.startswith("SHOW TABLES IN"):
-            db = s.split()[3].strip("`")
+            db = s.split()[3].replace("spark_catalog.", "").strip("`")
             tbl = s.split("'")[1]
             if db in show_tables_raises:
                 raise Exception("Missing database in namespace: " + db)
@@ -394,5 +394,17 @@ class TestSharedLocationRobustness:
         tables = {**HIVE, "we`ird.tbl": ("iceberg", "s3a://bucket/other")}
         mock_spark.sql.side_effect = _orphan_router(calls, tables, databases=("db", "we`ird"))
         ic.cleanup_table(mock_spark, "db.tbl", dry_run=True, remove_orphan_metadata=True)
-        assert any(c.startswith("SHOW TABLES IN `we``ird` LIKE") for c in calls)
-        assert not any(c.startswith("SHOW TABLES IN `db`") for c in calls)
+        assert any(c.startswith("SHOW TABLES IN spark_catalog.`we``ird` LIKE") for c in calls)
+        assert not any(c.startswith("SHOW TABLES IN spark_catalog.`db`") for c in calls)
+
+    def test_database_named_like_catalog_uses_spark_catalog(self, mock_spark):
+        calls = []
+        fs = _set_metadata_files(mock_spark)
+        tables = {**HIVE, "iceberg.tbl": ("iceberg", "s3a://bucket/db/tbl")}
+        mock_spark.sql.side_effect = _orphan_router(calls, tables, databases=("db", "iceberg"))
+        r = ic.cleanup_table(mock_spark, "db.tbl", dry_run=False, remove_orphan_metadata=True)
+        assert r["status"] == "SKIPPED_SHARED_LOCATION"
+        assert r["error"] == "iceberg.tbl"
+        assert any(c.startswith("SHOW TABLES IN spark_catalog.`iceberg` LIKE") for c in calls)
+        assert any("spark_catalog.`iceberg`.`tbl`" in c for c in calls)
+        assert not fs.delete.called

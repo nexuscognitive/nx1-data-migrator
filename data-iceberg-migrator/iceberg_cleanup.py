@@ -156,7 +156,7 @@ def _find_shared_iceberg_table(spark, full_name: str, location: str) -> str | No
         if other == full_name:
             continue
         try:
-            quoted_db = _quote_identifier(other_db)
+            quoted_db = f"spark_catalog.{_quote_identifier(other_db)}"
             if not spark.sql(f"SHOW TABLES IN {quoted_db} LIKE '{like_pattern}'").collect():
                 continue
             quoted_other = f"{quoted_db}.{_quote_identifier(tbl)}"
