@@ -227,3 +227,130 @@ class TestCleanupTables:
         results = ic.cleanup_tables(mock_spark, ["db.a", "db.b"], dry_run=True)
         assert [r["table"] for r in results] == ["db.a", "db.b"]
         assert all(r["status"] == "DRY_RUN" for r in results)
+
+
+def _orphan_router(sql_calls, tables, databases=("db",)):
+    def router(sql):
+        sql_calls.append(sql)
+        s = sql.strip()
+        up = s.upper()
+        df = MagicMock()
+        name = s.split()[-1]
+        if up.startswith("SHOW DATABASES"):
+            df.collect.return_value = [(d,) for d in databases]
+        elif up.startswith("SHOW TABLES IN"):
+            db = s.split()[3]
+            tbl = s.split("'")[1]
+            df.collect.return_value = [(db, tbl, False)] if f"{db}.{tbl}" in tables else []
+        elif up.startswith("DESCRIBE FORMATTED"):
+            if name not in tables:
+                raise Exception("not found")
+            provider, location = tables[name]
+            df.collect.return_value = [_row("Provider", provider), _row("Location", location)]
+        elif up.startswith("DESCRIBE "):
+            if name not in tables:
+                raise Exception("not found")
+            df.collect.return_value = []
+        else:
+            df.collect.return_value = []
+        return df
+    return router
+
+
+def _set_metadata_files(mock_spark, exists=True, names=("v1.metadata.json",)):
+    fs = mock_spark._jvm.org.apache.hadoop.fs.FileSystem.get.return_value
+    fs.exists.return_value = exists
+    statuses = []
+    for n in names:
+        st = MagicMock()
+        st.getPath.return_value.getName.return_value = n
+        statuses.append(st)
+    fs.listStatus.return_value = statuses
+    return fs
+
+
+HIVE = {"db.tbl": ("hive", "s3a://bucket/db/tbl/")}
+
+
+class TestRemoveOrphanMetadata:
+
+    def test_flag_off_keeps_skipped_not_iceberg(self, mock_spark):
+        fs = _set_metadata_files(mock_spark)
+        mock_spark.sql.side_effect = _orphan_router([], HIVE)
+        r = ic.cleanup_table(mock_spark, "db.tbl", dry_run=False)
+        assert r["status"] == "SKIPPED_NOT_ICEBERG"
+        assert not fs.delete.called
+
+    def test_dry_run(self, mock_spark):
+        fs = _set_metadata_files(mock_spark)
+        mock_spark.sql.side_effect = _orphan_router([], HIVE)
+        r = ic.cleanup_table(mock_spark, "db.tbl", dry_run=True, remove_orphan_metadata=True)
+        assert r["status"] == "DRY_RUN"
+        assert not fs.delete.called
+
+    def test_apply_deletes_only_metadata(self, mock_spark):
+        calls = []
+        fs = _set_metadata_files(mock_spark)
+        mock_spark.sql.side_effect = _orphan_router(calls, HIVE)
+        r = ic.cleanup_table(mock_spark, "db.tbl", dry_run=False, remove_orphan_metadata=True)
+        assert r["status"] == "CLEANED_ORPHAN_METADATA"
+        assert fs.delete.call_count == 1
+        mock_spark._jvm.org.apache.hadoop.fs.Path.assert_any_call("s3a://bucket/db/tbl/metadata")
+        assert "DROP TABLE" not in " ".join(calls).upper()
+
+    def test_no_metadata_folder(self, mock_spark):
+        fs = _set_metadata_files(mock_spark, exists=False)
+        mock_spark.sql.side_effect = _orphan_router([], HIVE)
+        r = ic.cleanup_table(mock_spark, "db.tbl", dry_run=False, remove_orphan_metadata=True)
+        assert r["status"] == "SKIPPED_NO_ORPHAN_METADATA"
+        assert not fs.delete.called
+
+    def test_metadata_folder_without_metadata_json(self, mock_spark):
+        fs = _set_metadata_files(mock_spark, names=("data.parquet",))
+        mock_spark.sql.side_effect = _orphan_router([], HIVE)
+        r = ic.cleanup_table(mock_spark, "db.tbl", dry_run=False, remove_orphan_metadata=True)
+        assert r["status"] == "SKIPPED_NO_ORPHAN_METADATA"
+        assert not fs.delete.called
+
+    def test_unknown_location_fails(self, mock_spark):
+        mock_spark.sql.side_effect = _make_router([], provider="hive", location=None)
+        r = ic.cleanup_table(mock_spark, "db.tbl", dry_run=False, remove_orphan_metadata=True)
+        assert r["status"] == "FAILED"
+        assert r["error"]
+
+    def test_shared_location_blocks(self, mock_spark):
+        fs = _set_metadata_files(mock_spark)
+        tables = {**HIVE, "db2.tbl": ("iceberg", "s3a://bucket/db/tbl")}
+        mock_spark.sql.side_effect = _orphan_router([], tables, databases=("db", "db2"))
+        r = ic.cleanup_table(mock_spark, "db.tbl", dry_run=False, remove_orphan_metadata=True)
+        assert r["status"] == "SKIPPED_SHARED_LOCATION"
+        assert r["error"] == "db2.tbl"
+        assert not fs.delete.called
+
+    def test_different_location_does_not_block(self, mock_spark):
+        fs = _set_metadata_files(mock_spark)
+        tables = {**HIVE, "db2.tbl": ("iceberg", "s3a://bucket/other/tbl")}
+        mock_spark.sql.side_effect = _orphan_router([], tables, databases=("db", "db2"))
+        r = ic.cleanup_table(mock_spark, "db.tbl", dry_run=False, remove_orphan_metadata=True)
+        assert r["status"] == "CLEANED_ORPHAN_METADATA"
+        assert fs.delete.called
+
+    def test_iceberg_table_path_unchanged(self, mock_spark):
+        calls = []
+        mock_spark.sql.side_effect = _make_router(calls, provider="iceberg")
+        r = ic.cleanup_table(mock_spark, "db.tbl", dry_run=False, remove_orphan_metadata=True)
+        assert r["status"] == "CLEANED"
+        assert "DROP TABLE IF EXISTS DB.TBL" in " ".join(calls).upper()
+
+    def test_works_with_drop_backups(self, mock_spark):
+        _set_metadata_files(mock_spark)
+        mock_spark.sql.side_effect = _orphan_router([], HIVE)
+        r = ic.cleanup_table(
+            mock_spark, "db.tbl", dry_run=True, drop_backups=True, remove_orphan_metadata=True
+        )
+        assert r["status"] == "DRY_RUN"
+        assert r["backup_results"] == []
+
+    def test_parse_args_accepts_flag(self):
+        assert ic.parse_args(["--tables", "db.t", "--remove-orphan-metadata"]).remove_orphan_metadata
+        assert not ic.parse_args(["--tables", "db.t"]).remove_orphan_metadata

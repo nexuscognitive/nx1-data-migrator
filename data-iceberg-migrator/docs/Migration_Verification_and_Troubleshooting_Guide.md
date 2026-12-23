@@ -421,7 +421,7 @@ The first token of `error_message` is a reason code, also shown under the status
 | `TASK_DID_NOT_PROCESS`            | The task ended before reaching this table, so no per-table result was captured.                      | **Re-run the DAG** for that database                                |
 | `TEXT_FORMAT_INPLACE_UNSUPPORTED` | Text/CSV table with `iceberg_inplace_text_ctas` disabled — in-place `migrate` only registers Parquet/ORC/Avro data files. | Issue 8                                                             |
 | `UNSUPPORTED_DATA_TYPE`           | A column type has no Iceberg equivalent.                                                             | Issue 6                                                             |
-| `UNSUPPORTED_SOURCE_FORMAT`       | Source data files are in a format Iceberg cannot read.                                               | Issue 9                                                             |
+| `UNSUPPORTED_SOURCE_FORMAT`       | Source data files are in a format Iceberg cannot read, **or** a leftover Iceberg `metadata/` folder sits under a Hive table (read as Parquet: "is not a Parquet file"). | Issue 9; leftover `metadata/`: `iceberg_cleanup.py --remove-orphan-metadata --apply` |
 | `VALIDATION_ERROR`                | Migration succeeded but validation did not pass. The detail names the failing check and the numbers. | Issue 3 (rows) · Issue 4 (partitions) · Issue 6 (schema)            |
 
 ### 4.5 Ready-to-use queries
