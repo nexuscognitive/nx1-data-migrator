@@ -43,6 +43,7 @@ from migrator_utils.migrations.shared import (
     PORTAL_DAG_SUFFIX,
     SSH_COMMAND_TIMEOUT,
     _cluster_auth_check_cmd,
+    _distcp_log_write_check_cmd,
     _hive_scratch_dir,
     _login_shell,
     build_s3_opts,
@@ -994,6 +995,7 @@ def validate_prerequisites(run_id: str) -> dict:
         "hive_available": False,
         "hadoop_distcp_available": False,
         "hadoop_fs_available": False,
+        "distcp_log_write": False,
         "errors": [],
     }
 
@@ -1148,6 +1150,33 @@ fi
                 validation_results["errors"].append(f"Hadoop FS: {error_msg}")
                 logger.error(f"Hadoop FS: FAILED - {error_msg}")
 
+            # 6. DistCp log folder write check: create and delete a marker in
+            # {cluster_distcp_log_root}/{service_account_user_id}, if it exists.
+            # Runs before cluster_login_setup, so a bad folder fails here, not mid-run.
+            logger.info("[6/6] Testing write access to the DistCp log folder...")
+            write_cmd = _distcp_log_write_check_cmd(
+                config.get("distcp_log_root", "/tmp"), mapr_user, run_id
+            )
+            _, stdout, stderr = client.exec_command(
+                _login_shell(write_cmd, config.get("cluster_type", "MapR")),
+                timeout=120,
+            )
+            output = stdout.read().decode()
+            stderr.read()
+            exit_code = stdout.channel.recv_exit_status()
+
+            if exit_code == 0 and "DISTCP_WRITE_FAIL" not in output:
+                validation_results["distcp_log_write"] = True
+                logger.info(f"DistCp log folder write check: PASSED - {output.strip()}")
+            else:
+                error_msg = (
+                    output.split("DISTCP_WRITE_FAIL:", 1)[-1].strip().split("\n")[0]
+                    if "DISTCP_WRITE_FAIL:" in output
+                    else f"write check failed (exit={exit_code})"
+                )
+                validation_results["errors"].append(f"DistCp log folder: {error_msg}")
+                logger.error(f"DistCp log folder write check: FAILED - {error_msg}")
+
     except Exception as e:
         error_msg = f"SSH connection failed: {str(e)}"
         if not validation_results["ssh_connectivity"]:
@@ -1169,6 +1198,9 @@ fi
         if not validation_results["hadoop_fs_available"]:
             validation_results["errors"].append("Hadoop FS: Skipped due to SSH failure")
             logger.warning("Hadoop FS: SKIPPED (SSH failed)")
+        if not validation_results["distcp_log_write"]:
+            validation_results["errors"].append("DistCp log folder: Skipped due to SSH failure")
+            logger.warning("DistCp log folder write check: SKIPPED (SSH failed)")
 
     # Final validation check
     logger.info("\n" + "=" * 60)
@@ -1183,6 +1215,7 @@ fi
             validation_results["hive_available"],
             validation_results["hadoop_distcp_available"],
             validation_results["hadoop_fs_available"],
+            validation_results["distcp_log_write"],
         ]
     )
 

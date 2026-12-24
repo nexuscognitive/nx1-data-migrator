@@ -93,12 +93,14 @@ EXPECTED_SCHEMA_ADDITIONS = (
 class TestValidatePrerequisitesFolderCopy:
 
     @staticmethod
-    def _responses(auth_exit=0, auth_out=b'CLUSTER_AUTH_OK'):
+    def _responses(auth_exit=0, auth_out=b'CLUSTER_AUTH_OK', write_exit=0,
+                   write_out=b'DISTCP_WRITE_OK: ok'):
         responses = [
             (MagicMock(), mock_ssh_stdout(0, b'SSH_TEST_OK'), MagicMock()),
             (MagicMock(), mock_ssh_stdout(auth_exit, auth_out), MagicMock()),
             (MagicMock(), mock_ssh_stdout(0, b'DISTCP_OK'), MagicMock()),
             (MagicMock(), mock_ssh_stdout(0, b'HADOOP_FS_OK'), MagicMock()),
+            (MagicMock(), mock_ssh_stdout(write_exit, write_out), MagicMock()),
         ]
         for r in responses:
             r[2].read.return_value = b''

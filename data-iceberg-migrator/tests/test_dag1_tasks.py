@@ -76,13 +76,14 @@ def assert_each_overall_status_case_preserves_skippable(calls):
 class TestValidatePrerequisites:
 
     @staticmethod
-    def _responses(distcp_out=b'DISTCP_OK'):
+    def _responses(distcp_out=b'DISTCP_OK', write_exit=0, write_out=b'DISTCP_WRITE_OK: ok'):
         responses = [
             (MagicMock(), mock_ssh_stdout(0, b'SSH_TEST_OK'), MagicMock()),
             (MagicMock(), mock_ssh_stdout(0, b'CLUSTER_AUTH_OK'), MagicMock()),
             (MagicMock(), mock_ssh_stdout(0, b'PYSPARK_HIVE_OK'), MagicMock()),
             (MagicMock(), mock_ssh_stdout(0, distcp_out), MagicMock()),
             (MagicMock(), mock_ssh_stdout(0, b'HADOOP_FS_OK'), MagicMock()),
+            (MagicMock(), mock_ssh_stdout(write_exit, write_out), MagicMock()),
         ]
         for r in responses:
             r[2].read.return_value = b''
@@ -119,6 +120,27 @@ class TestValidatePrerequisites:
         auth_cmd = client.exec_command.call_args_list[1][0][0]
         assert 'EXPECTED_USER=svc_wf' in auth_cmd
         assert 'Default principal' in auth_cmd
+
+    def test_write_check_failure_fails_the_precheck(self, mock_ssh_hook):
+        hook, client, _, _ = mock_ssh_hook
+        client.exec_command.side_effect = self._responses(
+            write_exit=1,
+            write_out=b'DISTCP_WRITE_FAIL: svc cannot create files in /tmp/logs/svc. Fix the owner.',
+        )
+
+        with pytest.raises(Exception, match='DistCp log folder: svc cannot create files'):
+            m.validate_prerequisites.function(run_id='test_run')
+        write_cmd = client.exec_command.call_args_list[5][0][0]
+        assert 'hadoop fs -touchz' in write_cmd
+
+    def test_write_check_runs_last_with_the_run_id(self, mock_ssh_hook):
+        hook, client, _, _ = mock_ssh_hook
+        client.exec_command.side_effect = self._responses()
+
+        m.validate_prerequisites.function(run_id='test_run')
+        write_cmd = client.exec_command.call_args_list[5][0][0]
+        assert 'hadoop fs -touchz' in write_cmd
+        assert '.validate_test_run' in write_cmd
 
     def test_ssh_failure_raises(self, mock_ssh_hook):
         hook, client, _, _ = mock_ssh_hook
