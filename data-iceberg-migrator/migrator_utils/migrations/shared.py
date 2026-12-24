@@ -1049,10 +1049,11 @@ def _cluster_auth_check_cmd(auth_method: str, expected_user: str) -> str:
         return f"""
 EXPECTED_USER={shlex.quote(expected_user)}
 if [ -z "$EXPECTED_USER" ]; then EXPECTED_USER=$(id -un); fi
-if maprlogin print 2>/dev/null | grep -qF -- "$EXPECTED_USER"; then
+MAPR_TICKET_OWNER=$(maprlogin print 2>/dev/null | sed -n 's/.*user = \\([^,]*\\),.*/\\1/p' | head -1)
+if [ -n "$MAPR_TICKET_OWNER" ] && [ "$MAPR_TICKET_OWNER" = "$EXPECTED_USER" ]; then
     echo "CLUSTER_AUTH_OK"
 else
-    echo "CLUSTER_AUTH_FAIL: No valid MapR ticket found for user '$EXPECTED_USER'. Run maprlogin on the edge node."
+    echo "CLUSTER_AUTH_FAIL: No valid MapR ticket found for user '$EXPECTED_USER' (active ticket user: '${{MAPR_TICKET_OWNER:-none}}'). Run maprlogin as that user on the edge node."
     exit 1
 fi
 """
@@ -1085,6 +1086,39 @@ klist 2>/dev/null | head -4
 # stays out of the pipeline so a profile's pipefail/errexit can't turn usage into a fail.
 DISTCP_CHECK_CMD = """DISTCP_USAGE=$(hadoop distcp 2>&1 || true)
 if printf '%s\\n' "$DISTCP_USAGE" | grep -i '^usage: distcp' >/dev/null; then echo DISTCP_OK; else echo DISTCP_FAIL; fi"""
+
+def _distcp_log_write_check_cmd(distcp_log_root: str, sa_user: str, run_id: str) -> str:
+    """Shell check that the DistCp log folder's user can create and then delete a file.
+
+    The folder is `{distcp_log_root}/{sa_user}`, the same parent cluster_login creates.
+    Prints DISTCP_WRITE_OK, DISTCP_WRITE_SKIP (folder not created yet), or
+    DISTCP_WRITE_FAIL: <reason> and exits 1. The marker name is per run, so
+    concurrent runs do not collide. The delete is attempted only after the create
+    succeeds, so a failed create leaves nothing behind.
+    """
+    root = str(distcp_log_root or '/tmp').rstrip('/') or '/tmp'
+    safe_run = re.sub(r'[^A-Za-z0-9_.-]', '_', str(run_id))
+    return f"""
+DISTCP_ROOT={shlex.quote(root)}
+CHECK_USER={shlex.quote(sa_user)}
+if [ -z "$CHECK_USER" ]; then CHECK_USER=$(id -un); fi
+CHECK_FOLDER="$DISTCP_ROOT/$CHECK_USER"
+if ! hadoop fs -test -e "$CHECK_FOLDER" >/dev/null 2>&1; then
+    echo "DISTCP_WRITE_SKIP: $CHECK_FOLDER does not exist yet"
+    exit 0
+fi
+CHECK_MARKER="$CHECK_FOLDER/.validate_{safe_run}"
+if ! hadoop fs -touchz "$CHECK_MARKER" >/dev/null 2>&1; then
+    echo "DISTCP_WRITE_FAIL: $CHECK_USER cannot create files in $CHECK_FOLDER. Fix the folder owner or permissions, or set cluster_distcp_log_root."
+    exit 1
+fi
+if ! hadoop fs -rm -skipTrash "$CHECK_MARKER" >/dev/null 2>&1; then
+    echo "DISTCP_WRITE_FAIL: $CHECK_USER created $CHECK_MARKER but could not delete it. Remove it manually, then fix the delete permission on $CHECK_FOLDER."
+    exit 1
+fi
+echo "DISTCP_WRITE_OK: $CHECK_USER can create and delete in $CHECK_FOLDER"
+"""
+
 
 def _edge_path_template(path: str) -> str:
     if not path:
@@ -1152,7 +1186,8 @@ if [ "{auth_method}" = "mapr" ]; then
     MAPR_TICKETFILE_LOCATION="{mapr_ticketfile}"
     export MAPR_TICKETFILE_LOCATION
 
-    if maprlogin print 2>/dev/null | grep -qF -- "$MIG_USER"; then
+    MAPR_TICKET_OWNER=$(maprlogin print 2>/dev/null | sed -n 's/.*user = \\([^,]*\\),.*/\\1/p' | head -1)
+    if [ -n "$MAPR_TICKET_OWNER" ] && [ "$MAPR_TICKET_OWNER" = "$MIG_USER" ]; then
         echo "Using existing valid MapR ticket"
     else
         echo "ERROR: No valid MapR ticket found"
@@ -1199,7 +1234,10 @@ chmod 755 "$RESOLVED_TEMP_DIR"
 echo "=== Creating DistCp log directory on cluster FS ==="
 RESOLVED_DISTCP_LOG_DIR="{distcp_log_root}/$MIG_USER/distcp_logs/{run_id}"
 hadoop fs -mkdir -p "$RESOLVED_DISTCP_LOG_DIR"
-hadoop fs -chmod 700 "$RESOLVED_DISTCP_LOG_DIR" || true
+if ! hadoop fs -chmod 700 "$RESOLVED_DISTCP_LOG_DIR"; then
+    echo "WARNING: could not set 700 on $RESOLVED_DISTCP_LOG_DIR; DistCp logs may be readable by other users"
+    echo "WARNING: fix manually with: hadoop fs -chmod 700 $RESOLVED_DISTCP_LOG_DIR"
+fi
 
 echo "CLUSTER_LOGIN_SUCCESS"
 echo "TEMP_DIR=$RESOLVED_TEMP_DIR"

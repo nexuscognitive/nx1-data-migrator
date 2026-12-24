@@ -1431,8 +1431,14 @@ class TestMaprTicketCheckIdentity:
         script = self._captured_script(
             {**self._BASE, 'service_account_user_id': 'svc_migration'}
         )
-        assert 'grep -qF -- "$MIG_USER"' in script
+        assert '"$MAPR_TICKET_OWNER" = "$MIG_USER"' in script
         assert 'CONFIGURED_SA_USER=svc_migration' in script
+
+    def test_chmod_failure_warns_instead_of_being_silenced(self):
+        script = self._captured_script({**self._BASE, 'service_account_user_id': 'svc_migration'})
+        assert 'chmod 700 "$RESOLVED_DISTCP_LOG_DIR" || true' not in script
+        assert 'if ! hadoop fs -chmod 700 "$RESOLVED_DISTCP_LOG_DIR"; then' in script
+        assert 'WARNING: could not set 700 on $RESOLVED_DISTCP_LOG_DIR' in script
 
     def test_a_shell_metacharacter_in_the_identity_cannot_break_out(self):
         """The identity is operator-supplied and lands in a script run over SSH
@@ -1451,7 +1457,7 @@ class TestMaprTicketCheckIdentity:
             "an empty pattern matches any maprlogin output, so the missing-ticket "
             "branch could never fire"
         )
-        assert 'grep -qF -- "$MIG_USER"' in script
+        assert '"$MAPR_TICKET_OWNER" = "$MIG_USER"' in script
 
 
 class TestClusterTypePerRun:

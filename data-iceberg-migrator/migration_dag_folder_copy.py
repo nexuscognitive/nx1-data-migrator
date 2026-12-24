@@ -24,6 +24,7 @@ import re
 import shlex
 import sys
 import time
+import uuid
 from datetime import datetime, timedelta
 from html import escape as _html_escape
 from pathlib import Path
@@ -40,6 +41,7 @@ from migrator_utils.migrations.shared import (
     DISTCP_CHECK_CMD,
     SSH_COMMAND_TIMEOUT,
     _cluster_auth_check_cmd,
+    _distcp_log_write_check_cmd,
     _login_shell,
     build_s3_opts,
     cluster_login,
@@ -569,6 +571,7 @@ def validate_prerequisites_folder_copy() -> dict:
         'cluster_auth': False,
         'hadoop_distcp_available': False,
         'hadoop_fs_available': False,
+        'distcp_log_write': False,
     }
     errors = []
 
@@ -642,12 +645,40 @@ def validate_prerequisites_folder_copy() -> dict:
                 errors.append(f"Hadoop FS: {msg}")
                 logger.error(f"Hadoop FS: FAILED - {msg}")
 
+            # 5. DistCp log folder write check: create and delete a marker in
+            # {cluster_distcp_log_root}/{service_account_user_id}, if it exists.
+            # This task has no run_id, so the marker gets a random per-call name.
+            logger.info("[5/5] Testing write access to the DistCp log folder...")
+            write_cmd = _distcp_log_write_check_cmd(
+                config.get('distcp_log_root', '/tmp'),
+                config.get('service_account_user_id', ''),
+                f"folder_copy_{uuid.uuid4().hex[:12]}",
+            )
+            _, stdout, stderr = client.exec_command(
+                _login_shell(write_cmd, config.get('cluster_type', 'MapR')), timeout=120
+            )
+            output = stdout.read().decode()
+            stderr.read()
+            exit_code = stdout.channel.recv_exit_status()
+            if exit_code == 0 and "DISTCP_WRITE_FAIL" not in output:
+                checks['distcp_log_write'] = True
+                logger.info(f"DistCp log folder write check: PASSED - {output.strip()}")
+            else:
+                msg = (
+                    output.split("DISTCP_WRITE_FAIL:", 1)[-1].strip().split("\n")[0]
+                    if "DISTCP_WRITE_FAIL:" in output
+                    else f"write check failed (exit={exit_code})"
+                )
+                errors.append(f"DistCp log folder: {msg}")
+                logger.error(f"DistCp log folder write check: FAILED - {msg}")
+
     except Exception as e:
         msg = f"SSH connection failed: {str(e)}"
         errors.append(f"SSH: {msg}")
         errors.append("Cluster auth: Skipped due to SSH failure")
         errors.append("DistCp: Skipped due to SSH failure")
         errors.append("Hadoop FS: Skipped due to SSH failure")
+        errors.append("DistCp log folder: Skipped due to SSH failure")
         logger.error(f"SSH connectivity: FAILED - {msg}")
 
     logger.info("=" * 60)
