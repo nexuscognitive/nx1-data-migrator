@@ -123,6 +123,7 @@ discovery that doesn't share these knobs; DAG 3 is folder-copy with no discovery
 | `migration_distcp_max_tables_per_batch`          | `MIGRATION_DISTCP_MAX_TABLES_PER_BATCH`         | `25`    | int                              | 1          | Cap on tables packed into one DistCp batch. |
 | `migration_distcp_call_timeout_max_seconds`      | `MIGRATION_DISTCP_CALL_TIMEOUT_MAX_SECONDS`     | `21600` | int (seconds)                    | 1          | Hard ceiling on a single `hadoop distcp` invocation (6h default). |
 | `migration_s3_metrics_timeout_seconds`           | `MIGRATION_S3_METRICS_TIMEOUT_SECONDS`          | `1800`  | int (seconds)                    | 1          | Cap on each S3 file-count/size scan before and after a DistCp (`hadoop fs -count`, falling back to `-ls -R`). A scan that hits it records 0 instead of holding the SSH session open. |
+| `migration_ssh_keepalive_seconds`                | `MIGRATION_SSH_KEEPALIVE_SECONDS`               | `30`    | int (seconds)                    | 1          | SSH keepalive interval on the DistCp sessions, so a firewall does not drop a session that is quiet while DistCp lists files or S3 is scanned. A session that drops after the copy finished is recovered from the done marker or the YARN final state rather than failing the table. |
 
 ### 6b. DistCp sizing: the queue budget (DAG 1 and DAG 3)
 

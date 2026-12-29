@@ -883,6 +883,199 @@ run_distcp_with_retry() {{
 """
 
 
+_DISTCP_DONE_MARKER = "===DISTCP_DONE==="
+_DISTCP_DONE_RE = re.compile(re.escape(_DISTCP_DONE_MARKER) + r"((?:[ \t]+\w+=\S*)*)")
+_S3_BEFORE_MARKER = "===S3_BEFORE==="
+_S3_BEFORE_RE = re.compile(re.escape(_S3_BEFORE_MARKER) + r" files=(\d+) bytes=(\d+)")
+_RECOUNT_RE = re.compile(r"RECOUNT files=(\d+) bytes=(\d+) ok=(\d)")
+_YARN_ACTIVE_STATES = {"NEW", "NEW_SAVING", "SUBMITTED", "ACCEPTED", "RUNNING"}
+_YARN_POLL_SECONDS = 60
+
+
+def _enable_ssh_keepalive(client, config: dict) -> None:
+    """Send SSH keepalives so a firewall does not reap a session that is quiet while DistCp lists or scans."""
+    try:
+        seconds = int(config.get("ssh_keepalive_seconds") or 30)
+        transport = client.get_transport()
+        if transport is not None:
+            transport.set_keepalive(seconds)
+    except Exception as e:
+        logger.warning(f"[DistCp] Could not enable SSH keepalive: {e}")
+
+
+def _parse_distcp_done(output: str) -> dict | None:
+    """Fields of the last DISTCP_DONE marker, or None when DistCp never returned."""
+    matches = list(_DISTCP_DONE_RE.finditer(output or ""))
+    if not matches:
+        return None
+    fields = {}
+    for pair in matches[-1].group(1).split():
+        key, _, val = pair.partition("=")
+        fields[key] = val
+    return fields
+
+
+def _parse_s3_before(output: str) -> tuple[int, int]:
+    match = _S3_BEFORE_RE.search(output or "")
+    return (int(match.group(1)), int(match.group(2))) if match else (0, 0)
+
+
+def _parse_yarn_status(text: str) -> tuple[str | None, str | None]:
+    """(State, Final-State) from `yarn application -status` output."""
+    state = re.search(r"^\s*State\s*:\s*([A-Z_]+)", text or "", re.MULTILINE)
+    final = re.search(r"^\s*Final-State\s*:\s*([A-Z_]+)", text or "", re.MULTILINE)
+    return (state.group(1) if state else None, final.group(1) if final else None)
+
+
+def _yarn_application_status(ssh, config: dict, app_id: str) -> tuple[str | None, str | None]:
+    command = f"yarn application -status {shlex.quote(app_id)} 2>&1"
+    with ssh.get_conn() as client:
+        _enable_ssh_keepalive(client, config)
+        _, stdout, stderr = client.exec_command(
+            _login_shell(command, config.get("cluster_type", "MapR")), timeout=120
+        )
+        text = stdout.read().decode(errors="replace") + "\n" + stderr.read().decode(errors="replace")
+        stdout.channel.recv_exit_status()
+    return _parse_yarn_status(text)
+
+
+def _wait_for_yarn_app(ssh, config: dict, app_id: str, label: str, max_wait_secs: float) -> str | None:
+    """Final-State of app_id once it leaves the active states, polling up to max_wait_secs.
+
+    Returns None when YARN cannot be read, and "RUNNING" when the application is
+    still active at the end of the wait, so the caller can kill it rather than let
+    a retry start a second writer under the same prefix.
+    """
+    deadline = time.monotonic() + max(0.0, max_wait_secs)
+    while True:
+        try:
+            state, final = _yarn_application_status(ssh, config, app_id)
+        except Exception as e:
+            logger.warning(f"[DistCp] {label}: could not read YARN status of {app_id}: {e}")
+            return None
+        if state not in _YARN_ACTIVE_STATES:
+            logger.info(f"[DistCp] {label}: YARN application {app_id} state={state} final={final}")
+            return final
+        if time.monotonic() + _YARN_POLL_SECONDS > deadline:
+            logger.warning(f"[DistCp] {label}: YARN application {app_id} still {state} after waiting")
+            return "RUNNING"
+        logger.info(f"[DistCp] {label}: YARN application {app_id} is {state}; waiting for it to finish")
+        time.sleep(_YARN_POLL_SECONDS)
+
+
+def _recount_s3(
+    ssh, config: dict, s3_opts: str, locations: list[str], metrics_timeout: int, label: str
+) -> tuple[int, int] | None:
+    """(files, bytes) under locations from a fresh SSH session; None if any scan did not complete."""
+    quoted = " ".join(shlex.quote(loc) for loc in locations)
+    command = (
+        _s3_metrics_shell(s3_opts, metrics_timeout)
+        + f"""
+total_f=0
+total_s=0
+ok=1
+for p in {quoted}; do
+    r=$(calculate_s3_metrics_hadoop "$p")
+    printf '%s\\n' "$r" | grep -q '^S3_METRICS_OK=1$' || ok=0
+    pf=$(printf '%s\\n' "$r" | sed -n 's/^S3_FILE_COUNT=//p')
+    ps=$(printf '%s\\n' "$r" | sed -n 's/^S3_TOTAL_SIZE=//p')
+    total_f=$((total_f + ${{pf:-0}}))
+    total_s=$((total_s + ${{ps:-0}}))
+done
+echo "RECOUNT files=$total_f bytes=$total_s ok=$ok"
+"""
+    )
+    try:
+        with ssh.get_conn() as client:
+            _enable_ssh_keepalive(client, config)
+            _, stdout, stderr = client.exec_command(
+                _login_shell(command, config.get("cluster_type", "MapR")),
+                timeout=len(locations) * 2 * metrics_timeout + 300,
+            )
+            out = stdout.read().decode(errors="replace")
+            stderr.read()
+            rc = stdout.channel.recv_exit_status()
+    except Exception as e:
+        logger.warning(f"[DistCp] {label}: S3 re-count failed: {e}")
+        return None
+    match = _RECOUNT_RE.search(out)
+    if rc != 0 or not match or match.group(3) != "1":
+        logger.warning(f"[DistCp] {label}: S3 re-count did not complete (exit {rc})")
+        return None
+    return int(match.group(1)), int(match.group(2))
+
+
+def _recover_dropped_distcp(
+    ssh,
+    config: dict,
+    output: str,
+    app_ids: list[str],
+    single_job: bool,
+    s3_opts: str,
+    locations: list[str],
+    metrics_timeout: int,
+    max_wait_secs: float,
+    label: str,
+) -> dict | None:
+    """Metrics for a copy whose SSH session dropped after DistCp succeeded, else None.
+
+    Proof of success is the DISTCP_DONE marker the script prints once every copy
+    returned, or, for a single-job copy only, the last YARN application ending
+    SUCCEEDED. A per-partition copy is never judged by YARN: its last job says
+    nothing about the partitions after it, which the dropped shell never ran.
+    An application still running at the end of the wait is killed, as a timeout
+    is, so the Airflow retry does not start a second writer.
+    """
+    done = _parse_distcp_done(output)
+    if done is not None:
+        if done.get("exit") != "0":
+            return None
+        how = "the DISTCP_DONE marker"
+    elif single_job and app_ids:
+        final = _wait_for_yarn_app(ssh, config, app_ids[-1], label, max_wait_secs)
+        if final == "RUNNING":
+            _kill_yarn_apps(ssh, [app_ids[-1]], config, label)
+            return None
+        if final != "SUCCEEDED":
+            return None
+        how = f"YARN application {app_ids[-1]} final state SUCCEEDED"
+        done = {}
+    else:
+        return None
+
+    def _field(key: str, fallback: int = 0) -> int:
+        try:
+            return int(done.get(key) or fallback)
+        except ValueError:
+            return fallback
+
+    before_files, before_bytes = _parse_s3_before(output)
+    files_before = _field("s3_files_before", before_files)
+    size_before = _field("s3_bytes_before", before_bytes)
+    logger.warning(
+        f"[DistCp] {label}: SSH session dropped after DistCp finished ({how}); "
+        f"not failing the table, re-counting S3 over a fresh session"
+    )
+    recount = _recount_s3(ssh, config, s3_opts, locations, metrics_timeout, label)
+    if recount is None:
+        files_after, size_after = 0, 0
+        logger.warning(f"[DistCp] {label}: S3 re-count failed; AFTER metrics recorded as 0")
+    else:
+        files_after, size_after = recount
+    return {
+        "is_incremental": done.get("incremental", "false").lower() == "true",
+        "bytes_copied": _field("bytes"),
+        "files_copied": _field("files"),
+        "s3_files_before": files_before,
+        "s3_size_before": size_before,
+        "s3_files_after": files_after,
+        "s3_size_after": size_after,
+        "s3_files_transferred": files_after - files_before if recount else 0,
+        "s3_bytes_transferred": size_after - size_before if recount else 0,
+        "deadline_skipped": _field("deadline_skipped"),
+    }
+
+
 def _kill_yarn_apps(ssh, app_ids: list[str], config: dict, label: str) -> None:
     """Kill DistCp YARN applications left behind by a timed-out client.
 
@@ -3296,12 +3489,14 @@ S3_FILE_COUNT_BEFORE=$(echo "$S3_BEFORE" | grep "^S3_FILE_COUNT=" | cut -d'=' -f
 S3_TOTAL_SIZE_BEFORE=$(echo "$S3_BEFORE" | grep "^S3_TOTAL_SIZE=" | cut -d'=' -f2)
 [ -z "$S3_FILE_COUNT_BEFORE" ] && S3_FILE_COUNT_BEFORE=0
 [ -z "$S3_TOTAL_SIZE_BEFORE" ] && S3_TOTAL_SIZE_BEFORE=0
+echo "{_S3_BEFORE_MARKER} files=$S3_FILE_COUNT_BEFORE bytes=$S3_TOTAL_SIZE_BEFORE"
 
 echo "=== Creating empty partition directories ==="
 {mkdir_calls}
 
 echo "=== Running distcp per-partition ==="
 {distcp_calls}
+echo "{_DISTCP_DONE_MARKER} exit=0 incremental=$INCR bytes=0 files=0 s3_files_before=$S3_FILE_COUNT_BEFORE s3_bytes_before=$S3_TOTAL_SIZE_BEFORE deadline_skipped=$DEADLINE_SKIPPED"
 
 echo "=== Calculating S3 metrics AFTER distcp (scoped to filtered partitions) ==="
 S3_AFTER=$(sum_s3_metrics_over_paths "${{DEST_PART_PATHS[@]}}")
@@ -3390,23 +3585,26 @@ S3_FILE_COUNT_BEFORE=$(echo "$S3_BEFORE" | grep "^S3_FILE_COUNT=" | cut -d'=' -f
 S3_TOTAL_SIZE_BEFORE=$(echo "$S3_BEFORE" | grep "^S3_TOTAL_SIZE=" | cut -d'=' -f2)
 [ -z "$S3_FILE_COUNT_BEFORE" ] && S3_FILE_COUNT_BEFORE=0
 [ -z "$S3_TOTAL_SIZE_BEFORE" ] && S3_TOTAL_SIZE_BEFORE=0
+echo "{_S3_BEFORE_MARKER} files=$S3_FILE_COUNT_BEFORE bytes=$S3_TOTAL_SIZE_BEFORE"
 
 echo "=== Creating empty partition directories ==="
 {mkdir_calls}
 
 echo "=== Running distcp using source path list (delete disabled) ==="
 set +e
+exec 3>&1
 DISTCP_OUTPUT=$(run_distcp_with_retry {call_timeout} hadoop distcp{s3_opts}{jvm_opts} -update{crc_flag} -m {mappers} -bandwidth {bandwidth} -strategy {strategy} \\
-    -log {distcp_log_dir}/distcp_{tbl}.log -f "$PATHLIST" "{s3_loc}" 2>&1)
+    -log {distcp_log_dir}/distcp_{tbl}.log -f "$PATHLIST" "{s3_loc}" 2>&1 | while IFS= read -r _l || [ -n "$_l" ]; do printf '%s\\n' "$_l" >&3; printf '%s\\n' "$_l"; done; exit ${{PIPESTATUS[0]}})
 DISTCP_EXIT=$?
+exec 3>&-
 set -e
-echo "$DISTCP_OUTPUT"
 rm -f "$PATHLIST"
 
 BYTES_COPIED=$(echo "$DISTCP_OUTPUT" | grep -i "Bytes Copied" | grep -oE '[0-9,]+' | tail -1 | tr -d ',')
 FILES_COPIED=$(echo "$DISTCP_OUTPUT" | grep -iE "Files Copied|Number of files copied" | grep -oE '[0-9,]+' | tail -1 | tr -d ',')
 [ -z "$BYTES_COPIED" ] && BYTES_COPIED=0
 [ -z "$FILES_COPIED" ] && FILES_COPIED=0
+echo "{_DISTCP_DONE_MARKER} exit=$DISTCP_EXIT incremental=$INCR bytes=$BYTES_COPIED files=$FILES_COPIED s3_files_before=$S3_FILE_COUNT_BEFORE s3_bytes_before=$S3_TOTAL_SIZE_BEFORE deadline_skipped=0"
 
 echo "=== Calculating S3 metrics AFTER distcp (scoped to filtered partitions) ==="
 S3_AFTER=$(sum_s3_metrics_over_paths "${{DEST_PART_PATHS[@]}}")
@@ -3447,19 +3645,22 @@ S3_FILE_COUNT_BEFORE=$(echo "$S3_BEFORE" | grep "^S3_FILE_COUNT=" | cut -d'=' -f
 S3_TOTAL_SIZE_BEFORE=$(echo "$S3_BEFORE" | grep "^S3_TOTAL_SIZE=" | cut -d'=' -f2)
 [ -z "$S3_FILE_COUNT_BEFORE" ] && S3_FILE_COUNT_BEFORE=0
 [ -z "$S3_TOTAL_SIZE_BEFORE" ] && S3_TOTAL_SIZE_BEFORE=0
+echo "{_S3_BEFORE_MARKER} files=$S3_FILE_COUNT_BEFORE bytes=$S3_TOTAL_SIZE_BEFORE"
 
 echo "=== Running distcp ==="
 set +e
+exec 3>&1
 DISTCP_OUTPUT=$(run_distcp_with_retry {call_timeout} hadoop distcp{s3_opts}{jvm_opts} -update{crc_flag} -delete -m {mappers} -bandwidth {bandwidth} -strategy {strategy} \\
-    -log {distcp_log_dir}/distcp_{tbl}.log "{source_loc}" "{s3_loc}" 2>&1)
+    -log {distcp_log_dir}/distcp_{tbl}.log "{source_loc}" "{s3_loc}" 2>&1 | while IFS= read -r _l || [ -n "$_l" ]; do printf '%s\\n' "$_l" >&3; printf '%s\\n' "$_l"; done; exit ${{PIPESTATUS[0]}})
 DISTCP_EXIT=$?
+exec 3>&-
 set -e
-echo "$DISTCP_OUTPUT"
 
 BYTES_COPIED=$(echo "$DISTCP_OUTPUT" | grep -i "Bytes Copied" | grep -oE '[0-9,]+' | tail -1 | tr -d ',')
 FILES_COPIED=$(echo "$DISTCP_OUTPUT" | grep -iE "Files Copied|Number of files copied" | grep -oE '[0-9,]+' | tail -1 | tr -d ',')
 [ -z "$BYTES_COPIED" ] && BYTES_COPIED=0
 [ -z "$FILES_COPIED" ] && FILES_COPIED=0
+echo "{_DISTCP_DONE_MARKER} exit=$DISTCP_EXIT incremental=$INCR bytes=$BYTES_COPIED files=$FILES_COPIED s3_files_before=$S3_FILE_COUNT_BEFORE s3_bytes_before=$S3_TOTAL_SIZE_BEFORE deadline_skipped=0"
 
 echo "=== Calculating S3 metrics AFTER distcp ==="
 S3_AFTER=$(calculate_s3_metrics_hadoop "{s3_loc}")
@@ -3499,6 +3700,7 @@ exit 0
             yarn_application_ids = []
             yarn_application_id = None
             with ssh.get_conn() as client:
+                _enable_ssh_keepalive(client, config)
                 _, stdout, stderr = client.exec_command(
                     _login_shell(cmd, config.get("cluster_type", "MapR")),
                     timeout=_ssh_read_timeout(call_timeout),
@@ -3601,6 +3803,43 @@ exit 0
                     logger.warning(
                         f"[DistCp] Metrics block not found in output for {src_db}.{tbl} — all metrics will be 0"
                     )
+                    if exit_code == -1:
+                        per_partition_copy = bool(
+                            partition_filter_active and filtered_partitions and preserve_delete
+                        )
+                        recovered = _recover_dropped_distcp(
+                            ssh,
+                            config,
+                            output,
+                            yarn_application_ids,
+                            single_job=not per_partition_copy,
+                            s3_opts=s3_opts,
+                            locations=(
+                                [f"{s3_loc}/{p}" for p in filtered_partitions]
+                                if partition_filter_active and filtered_partitions
+                                else [s3_loc]
+                            ),
+                            metrics_timeout=metrics_timeout,
+                            max_wait_secs=min(
+                                call_timeout,
+                                _DISTCP_EXECUTION_TIMEOUT.total_seconds()
+                                - (time.monotonic() - batch_started_at)
+                                - _SSH_READ_SLACK_SECONDS,
+                            ),
+                            label=f"{src_db}.{tbl}",
+                        )
+                        if recovered is not None:
+                            is_incr = recovered["is_incremental"]
+                            bytes_copied = recovered["bytes_copied"]
+                            files_copied = recovered["files_copied"]
+                            s3_size_before = recovered["s3_size_before"]
+                            s3_files_before = recovered["s3_files_before"]
+                            s3_size_after = recovered["s3_size_after"]
+                            s3_files_after = recovered["s3_files_after"]
+                            s3_bytes_transferred = recovered["s3_bytes_transferred"]
+                            s3_files_transferred = recovered["s3_files_transferred"]
+                            deadline_skipped = recovered["deadline_skipped"]
+                            exit_code = 0
 
                 if exit_code != 0:
                     # get_pty=True merges stderr into stdout, so stderr is usually empty.

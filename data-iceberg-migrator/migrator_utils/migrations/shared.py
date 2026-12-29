@@ -909,6 +909,10 @@ def get_config() -> dict:
             'migration_s3_metrics_timeout_seconds',
             'MIGRATION_S3_METRICS_TIMEOUT_SECONDS', '1800'
         ),
+        'ssh_keepalive_seconds': _int_var(
+            'migration_ssh_keepalive_seconds',
+            'MIGRATION_SSH_KEEPALIVE_SECONDS', '30'
+        ),
 
         # Spark Configuration
         'spark_conn_id': _var('migration_spark_conn_id', 'MIGRATION_SPARK_CONN_ID', 'spark_default'),
