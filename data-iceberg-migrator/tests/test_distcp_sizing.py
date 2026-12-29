@@ -2,10 +2,14 @@
 
 import pytest
 from migrator_utils.migrations.shared import (
+    container_mb_for_heap,
     distcp_budget,
+    distcp_container_kill_hint,
     distcp_job_size,
     distcp_jvm_opts,
     distcp_sizing_mode,
+    effective_distcp_map_memory_mb,
+    parse_heap_mb,
 )
 
 
@@ -136,3 +140,70 @@ class TestDistcpQueueOpts:
     def test_queue_precedes_extra_opts(self):
         cfg = _config(yarn_queue_name='q1', distcp_extra_hadoop_opts='-Dfoo=bar')
         assert distcp_jvm_opts(cfg) == " -Dmapreduce.job.queuename=q1 -Dfoo=bar"
+
+
+class TestMapMemoryFitsHeap:
+    @pytest.mark.parametrize(
+        ('java_opts', 'expected'),
+        [
+            ('-Xmx6144M', 6144),
+            ('-Xmx3276m -XX:+UseG1GC', 3276),
+            ('-Xmx4g', 4096),
+            ('-Xmx2097152k', 2048),
+            ('-Xmx1073741824', 1024),
+            ('-Xmx2g -Xmx3g', 3072),
+            ('-XX:+UseG1GC', None),
+            ('', None),
+        ],
+    )
+    def test_parse_heap_mb(self, java_opts, expected):
+        assert parse_heap_mb(java_opts) == expected
+
+    def test_container_rounds_up_to_512(self):
+        assert container_mb_for_heap(6144) == 7680
+        assert container_mb_for_heap(3276) == 4096
+        assert container_mb_for_heap(1000) == 1536
+
+    def test_heap_without_memory_sizes_container(self, caplog):
+        cfg = _config(distcp_map_java_opts='-Xmx6144M')
+        assert distcp_jvm_opts(cfg) == " -Dmapreduce.map.memory.mb=7680 -Dmapreduce.map.java.opts=-Xmx6144M"
+        assert 'migration_distcp_map_memory_mb is not set' in caplog.text
+
+    def test_memory_below_heap_is_raised(self):
+        cfg = _config(distcp_map_memory_mb='1024', distcp_map_java_opts='-Xmx6144M')
+        assert ' -Dmapreduce.map.memory.mb=7680' in distcp_jvm_opts(cfg)
+
+    def test_memory_above_heap_is_kept(self):
+        cfg = _config(distcp_map_memory_mb='4096', distcp_map_java_opts='-Xmx3276m')
+        assert effective_distcp_map_memory_mb(cfg) == '4096'
+
+    def test_tight_memory_is_kept_with_warning(self, caplog):
+        cfg = _config(distcp_map_memory_mb='6400', distcp_map_java_opts='-Xmx6144m')
+        assert effective_distcp_map_memory_mb(cfg) == '6400'
+        assert 'little room' in caplog.text
+
+    def test_memory_without_heap_is_unchanged(self):
+        assert effective_distcp_map_memory_mb(_config(distcp_map_memory_mb='2048')) == '2048'
+        assert effective_distcp_map_memory_mb(_config()) == ''
+
+    def test_non_numeric_memory_with_heap_is_derived(self):
+        cfg = _config(distcp_map_memory_mb='abc', distcp_map_java_opts='-Xmx2g')
+        assert effective_distcp_map_memory_mb(cfg) == '2560'
+
+
+class TestContainerKillHint:
+    _LINE = (
+        "Container [pid=1,containerID=c_1] is running beyond physical memory limits. "
+        "Current usage: 1.1 GB of 1 GB physical memory used; 8.9 GB of 2.1 GB virtual memory used. "
+        "Killing container.\n"
+    )
+
+    def test_hint_names_usage_and_count(self):
+        hint = distcp_container_kill_hint(self._LINE * 3)
+        assert '1.1 GB used of 1 GB' in hint
+        assert '3 task attempt(s)' in hint
+        assert 'migration_distcp_map_memory_mb' in hint
+
+    def test_no_kill_no_hint(self):
+        assert distcp_container_kill_hint('Job failed as tasks failed. failedMaps:1') == ''
+        assert distcp_container_kill_hint('') == ''
