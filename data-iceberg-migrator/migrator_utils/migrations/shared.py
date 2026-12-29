@@ -896,6 +896,16 @@ def get_config() -> dict:
                 'MIGRATION_DISTCP_PRESERVE_DELETE', 'true'
             )
         ).strip().lower() in ('1', 'true', 'yes', 'y', 'on'),
+        'distcp_skip_existing_partitions': str(
+            _var(
+                'migration_distcp_skip_existing_partitions',
+                'MIGRATION_DISTCP_SKIP_EXISTING_PARTITIONS', 'false'
+            )
+        ).strip().lower() in ('1', 'true', 'yes', 'y', 'on'),
+        'distcp_skip_existing_max_partition_jobs': _int_var(
+            'migration_distcp_skip_existing_max_partition_jobs',
+            'MIGRATION_DISTCP_SKIP_EXISTING_MAX_PARTITION_JOBS', '25'
+        ),
 
         'distcp_max_tables_per_batch': _int_var(
             'migration_distcp_max_tables_per_batch',

@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, patch
 import migration_dag_mapr_to_s3 as m
 import pytest
 
+from . import conftest
 from .helpers import distcp_call, mock_ssh_stdout
 
 _HAS_SHELL = bool(shutil.which('bash') and shutil.which('timeout'))
@@ -362,3 +363,158 @@ class TestRunDistcpRecoversDroppedSession:
             _, row = self._run(mock_ssh_hook, sample_discovery, '', exit_code=0)
         recover.assert_not_called()
         assert row['status'] == 'COMPLETED'
+
+
+class TestLocationPath:
+    @pytest.mark.parametrize(
+        ('location', 'expected'),
+        [
+            ('maprfs:/datalake/dptm/T', '/datalake/dptm/T'),
+            ('maprfs:///datalake/dptm/T/', '/datalake/dptm/T'),
+            ('s3a://bucket/db/t', '/db/t'),
+            ('/plain/path/', '/plain/path'),
+        ],
+    )
+    def test_strips_scheme_and_authority(self, location, expected):
+        assert m._location_path(location) == expected
+
+
+_PRECHECK_HADOOP = """
+last="${@: -1}"
+op=""
+for a in "$@"; do case "$a" in -test|-ls) op=$a; break ;; esac; done
+case "$op" in
+  -test) [ -z "$FAKE_DEST_MISSING" ] ;;
+  -ls)
+    case "$last" in
+      maprfs:*)
+        echo "drwxr-xr-x   - u g          0 2026-12-27 10:00 maprfs:///datalake/dptm/T/d=1"
+        echo "-rw-r--r--   3 u g        100 2026-12-27 10:00 maprfs:///datalake/dptm/T/d=1/part-0"
+        echo "-rw-r--r--   3 u g        200 2026-12-27 10:00 maprfs:///datalake/dptm/T/d=1/part 1"
+        echo "-rw-r--r--   3 u g        300 2026-12-27 10:00 maprfs:///datalake/dptm/T/d=2/part-0" ;;
+      s3a:*)
+        echo "-rw-rw-rw-   1 u g        100 2026-12-27 10:00 s3a://b/db/t/d=1/part-0"
+        echo "-rw-rw-rw-   1 u g        200 2026-12-27 10:00 s3a://b/db/t/d=1/part 1"
+        echo "-rw-rw-rw-   1 u g         50 2026-12-27 10:00 s3a://b/db/t/d=9/part-0" ;;
+    esac ;;
+esac
+"""
+
+
+def _precheck(tmp_path, **env):
+    bin_dir = _fake_hadoop(tmp_path, _PRECHECK_HADOOP)
+    shell = m._skip_existing_precheck_shell('maprfs:/datalake/dptm/T', 's3a://b/db/t', '', 30)
+    proc = subprocess.run(
+        ['bash', '-c', shell], capture_output=True, text=True, timeout=60,
+        env={'PATH': f'{bin_dir}:/usr/bin:/bin', **env},
+    )
+    return m._parse_skip_existing_precheck(proc.stdout)
+
+
+@pytest.mark.skipif(not _HAS_SHELL, reason='needs bash and coreutils timeout')
+class TestSkipExistingPrecheckShell:
+    def test_only_directories_that_differ_are_pending(self, tmp_path):
+        plan = _precheck(tmp_path)
+        assert plan['pending'] == ['d=2']
+        assert plan['pending_files'] == {'d=2': 1}
+        assert plan['pending_bytes'] == {'d=2': 300}
+        assert plan['skipped'] == 1
+        assert plan['source_dirs'] == 2
+        assert plan['extra_on_destination'] == ['d=9']
+
+    def test_first_copy_has_no_plan(self, tmp_path):
+        assert _precheck(tmp_path, FAKE_DEST_MISSING='1') is None
+
+
+class TestParseSkipExistingPrecheck:
+    def test_failed_listing_has_no_plan(self):
+        out = 'SRC\td=1\t2\t300\nPRECHECK_DONE src_rc=0 dst_rc=124\n'
+        assert m._parse_skip_existing_precheck(out) is None
+
+    def test_missing_done_line_has_no_plan(self):
+        assert m._parse_skip_existing_precheck('SRC\td=1\t2\t300\n') is None
+
+    def test_everything_matching_has_nothing_pending(self):
+        out = 'SRC\td=1\t2\t300\nDST\td=1\t2\t300\nPRECHECK_DONE src_rc=0 dst_rc=0\n'
+        plan = m._parse_skip_existing_precheck(out)
+        assert plan['pending'] == []
+        assert plan['skipped'] == 1
+
+    def test_size_difference_is_pending(self):
+        out = 'SRC\td=1\t2\t300\nDST\td=1\t2\t299\nPRECHECK_DONE src_rc=0 dst_rc=0\n'
+        assert m._parse_skip_existing_precheck(out)['pending'] == ['d=1']
+
+
+def _plan(pending, skipped=3):
+    return {
+        'pending': pending,
+        'pending_files': {p: 2 for p in pending},
+        'pending_bytes': {p: 2048 for p in pending},
+        'skipped': skipped,
+        'source_dirs': skipped + len(pending),
+        'extra_on_destination': [],
+    }
+
+
+def _skip_script(mock_ssh_hook, discovery, plan, enabled='true', max_jobs='25'):
+    _, client, _, _ = mock_ssh_hook
+    stderr = MagicMock()
+    stderr.read.return_value = b''
+    client.exec_command.return_value = (MagicMock(), mock_ssh_stdout(0, b''), stderr)
+    variables = {
+        'migration_distcp_skip_existing_partitions': enabled,
+        'migration_distcp_skip_existing_max_partition_jobs': max_jobs,
+    }
+    with (
+        patch.dict(conftest.MOCK_VARIABLES, variables),
+        patch.object(m, '_skip_existing_plan', return_value=plan) as planner,
+    ):
+        m.run_distcp_ssh.function.__wrapped__(**distcp_call(discovery))
+    scripts = [c.args[0] for c in client.exec_command.call_args_list if '===DISTCP_METRICS_START===' in c.args[0]]
+    return planner, scripts[-1]
+
+
+@pytest.mark.usefixtures('_no_checkpoint_io')
+class TestSkipExistingCopyPath:
+    def test_disabled_by_default_never_runs_the_precheck(self, mock_ssh_hook, sample_discovery):
+        planner, script = _skip_script(mock_ssh_hook, sample_discovery, _plan(['d=2']), enabled='false')
+        planner.assert_not_called()
+        assert 'skip-existing' not in script
+
+    def test_only_pending_directories_are_copied(self, mock_ssh_hook, sample_discovery):
+        planner, script = _skip_script(mock_ssh_hook, sample_discovery, _plan(['d=2', 'd=3']))
+        planner.assert_called_once()
+        assert script.count('hadoop distcp') == 2
+        assert '/d=2 ' in script and '/d=3 ' in script
+        assert '-update -skipcrccheck -delete' in script or '-update -delete' in script
+        assert 'Running distcp per-directory (skip-existing)' in script
+
+    def test_nothing_pending_copies_nothing(self, mock_ssh_hook, sample_discovery):
+        _, script = _skip_script(mock_ssh_hook, sample_discovery, _plan([]))
+        assert 'hadoop distcp' not in script
+        assert '===DISTCP_DONE=== exit=0' in script
+
+    def test_too_many_pending_falls_back_to_whole_table(self, mock_ssh_hook, sample_discovery):
+        _, script = _skip_script(mock_ssh_hook, sample_discovery, _plan(['d=1', 'd=2', 'd=3']), max_jobs='2')
+        assert 'skip-existing' not in script
+        assert script.count('hadoop distcp') == 1
+
+    def test_files_at_the_root_fall_back_to_whole_table(self, mock_ssh_hook, sample_discovery):
+        _, script = _skip_script(mock_ssh_hook, sample_discovery, _plan(['']))
+        assert 'skip-existing' not in script
+
+    def test_no_plan_keeps_the_whole_table_copy(self, mock_ssh_hook, sample_discovery):
+        _, script = _skip_script(mock_ssh_hook, sample_discovery, None)
+        assert 'skip-existing' not in script
+        assert script.count('hadoop distcp') == 1
+
+    @pytest.mark.skipif(not _HAS_SHELL, reason='needs bash and coreutils timeout')
+    def test_generated_script_runs_and_marks_done(self, tmp_path, mock_ssh_hook, sample_discovery):
+        _, script = _skip_script(mock_ssh_hook, sample_discovery, _plan(['d=2']))
+        proc = _run_script(tmp_path, script, FAKE_DEST_EXISTS='1')
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert proc.stdout.count('Submitted application') == 1
+        done = m._parse_distcp_done(proc.stdout)
+        assert done['exit'] == '0'
+        assert done['deadline_skipped'] == '0'
+        assert 'DEADLINE_SKIPPED_PARTITIONS=0' in proc.stdout

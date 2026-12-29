@@ -1005,6 +1005,104 @@ echo "RECOUNT files=$total_f bytes=$total_s ok=$ok"
     return int(match.group(1)), int(match.group(2))
 
 
+_PRECHECK_LINE_RE = re.compile(r"^(SRC|DST)\t(.*)\t(\d+)\t(\d+)\s*$")
+_PRECHECK_DONE_RE = re.compile(r"PRECHECK_DONE src_rc=(\d+) dst_rc=(\d+)")
+
+
+def _location_path(location: str) -> str:
+    """Path part of a URI (maprfs:/a/b, s3a://bucket/a/b, /a/b) without scheme, authority or trailing slash."""
+    rest = location.split("://", 1)[1].split("/", 1)[-1] if "://" in location else location.split(":", 1)[-1]
+    return "/" + rest.strip("/")
+
+
+def _skip_existing_precheck_shell(source_loc: str, s3_loc: str, s3_opts: str, metrics_timeout: int) -> str:
+    """List source and destination once each and print files/bytes per directory that holds files."""
+    awk = (
+        "awk -v tag=\"$2\" -v root=\"$3\" '/^-/ {{ p = $0; for (i = 0; i < 7; i++) sub(/^[^ ]+ +/, \"\", p); "
+        "at = index(p, root \"/\"); if (!at) next; rel = substr(p, at + length(root) + 1); "
+        "n = split(rel, a, \"/\"); d = (n > 1) ? substr(rel, 1, length(rel) - length(a[n]) - 1) : \"\"; "
+        "c[d]++; b[d] += $5 }} END {{ for (d in c) printf \"%s\\t%s\\t%d\\t%.0f\\n\", tag, d, c[d], b[d] }}'"
+    )
+    return f"""
+{_s3_metrics_shell(s3_opts, metrics_timeout)}
+list_dirs() {{
+    $S3_METRICS_TIMEOUT_PREFIX hadoop fs$4 -ls -R "$1" 2>/dev/null | {awk}
+    return ${{PIPESTATUS[0]}}
+}}
+if ! hadoop fs{s3_opts} -test -d {shlex.quote(s3_loc)} 2>/dev/null; then
+    echo "PRECHECK_DEST_MISSING"
+    exit 0
+fi
+set +e
+list_dirs {shlex.quote(source_loc)} SRC {shlex.quote(_location_path(source_loc))} ""
+src_rc=$?
+list_dirs {shlex.quote(s3_loc)} DST {shlex.quote(_location_path(s3_loc))} {shlex.quote(s3_opts)}
+dst_rc=$?
+echo "PRECHECK_DONE src_rc=$src_rc dst_rc=$dst_rc"
+"""
+
+
+def _parse_skip_existing_precheck(output: str) -> dict | None:
+    """Directories still to copy from the precheck listing, or None when it is unusable."""
+    if "PRECHECK_DEST_MISSING" in (output or ""):
+        return None
+    done = _PRECHECK_DONE_RE.search(output or "")
+    if not done or done.group(1) != "0" or done.group(2) != "0":
+        return None
+    listing = {"SRC": {}, "DST": {}}
+    for line in output.splitlines():
+        match = _PRECHECK_LINE_RE.match(line.rstrip("\r"))
+        if match:
+            tag, rel, files, size = match.groups()
+            listing[tag][rel] = (int(files), int(size))
+    src, dst = listing["SRC"], listing["DST"]
+    if not src:
+        return None
+    pending = sorted(rel for rel, counts in src.items() if dst.get(rel) != counts)
+    return {
+        "pending": pending,
+        "pending_files": {rel: src[rel][0] for rel in pending},
+        "pending_bytes": {rel: src[rel][1] for rel in pending},
+        "skipped": len(src) - len(pending),
+        "source_dirs": len(src),
+        "extra_on_destination": sorted(set(dst) - set(src)),
+    }
+
+
+def _skip_existing_plan(
+    ssh, config: dict, source_loc: str, s3_loc: str, s3_opts: str, metrics_timeout: int, label: str
+) -> dict | None:
+    """Run the skip-existing precheck over its own SSH session; None means copy the whole table as before."""
+    command = _skip_existing_precheck_shell(source_loc, s3_loc, s3_opts, metrics_timeout)
+    try:
+        with ssh.get_conn() as client:
+            _enable_ssh_keepalive(client, config)
+            _, stdout, stderr = client.exec_command(
+                _login_shell(command, config.get("cluster_type", "MapR")),
+                timeout=2 * metrics_timeout + 300,
+            )
+            output = stdout.read().decode(errors="replace")
+            stderr.read()
+            stdout.channel.recv_exit_status()
+    except Exception as e:
+        logger.warning(f"[SkipExisting] {label}: precheck failed ({e}); copying the whole table")
+        return None
+    plan = _parse_skip_existing_precheck(output)
+    if plan is None:
+        logger.info(f"[SkipExisting] {label}: no usable precheck (first copy or listing failed); copying the whole table")
+        return None
+    logger.info(
+        f"[SkipExisting] {label}: {plan['skipped']}/{plan['source_dirs']} director(ies) already match "
+        f"in S3, {len(plan['pending'])} to copy"
+    )
+    if plan["extra_on_destination"]:
+        logger.warning(
+            f"[SkipExisting] {label}: {len(plan['extra_on_destination'])} director(ies) exist only in S3 "
+            f"and are left in place (e.g. {plan['extra_on_destination'][:3]})"
+        )
+    return plan
+
+
 def _recover_dropped_distcp(
     ssh,
     config: dict,
@@ -3379,6 +3477,8 @@ def run_distcp_ssh(
                 f"{'per-partition with delete preservation' if preserve_delete else 'path-list additive copy (delete disabled)'}"
             )
 
+        skip_plan = None
+        skip_existing_jobs = False
         if partition_filter_active and filtered_partitions:
             dest_part_paths_quoted = ' '.join(
                 shlex.quote(f"{s3_loc}/{p}") for p in filtered_partitions
@@ -3633,6 +3733,94 @@ echo "PARTITIONS_REQUESTED={len(filtered_partitions)}"
 exit 0
 """
         else:
+            skip_plan = None
+            if config.get("distcp_skip_existing_partitions"):
+                skip_plan = _skip_existing_plan(
+                    ssh, config, source_loc, s3_loc, s3_opts, metrics_timeout, f"{src_db}.{tbl}"
+                )
+            max_skip_jobs = int(config.get("distcp_skip_existing_max_partition_jobs") or 25)
+            if skip_plan is not None and skip_plan["pending"] and (
+                "" in skip_plan["pending"] or len(skip_plan["pending"]) > max_skip_jobs
+            ):
+                logger.info(
+                    f"[SkipExisting] {src_db}.{tbl}: {len(skip_plan['pending'])} director(ies) to copy "
+                    f"(limit {max_skip_jobs}, or files at the table root); one whole-table copy instead"
+                )
+                skip_plan = None
+        if skip_plan is not None:
+            skip_existing_jobs = True
+            skip_calls = ""
+            for job_idx, rel in enumerate(skip_plan["pending"]):
+                job_timeout = _call_timeout_seconds(
+                    estimate_distcp_cost(
+                        {
+                            **t,
+                            "partition_filter_active": True,
+                            "filtered_partitions": [rel],
+                            "filtered_file_count": skip_plan["pending_files"][rel],
+                            "filtered_source_size_bytes": skip_plan["pending_bytes"][rel],
+                            "partition_file_counts": {rel: skip_plan["pending_files"][rel]},
+                        },
+                        config,
+                    ),
+                    config,
+                )
+                src_dir = shlex.quote(f"{source_loc}/{rel}")
+                dst_dir = shlex.quote(f"{s3_loc}/{rel}")
+                skip_calls += f"""
+echo "=== Copying partition: {src_dir} -> {dst_dir} ==="
+if deadline_ok; then
+run_distcp_with_retry {job_timeout} hadoop distcp{s3_opts}{jvm_opts} -update{crc_flag} -delete -m {mappers} -bandwidth {bandwidth} -strategy {strategy} \\
+    -log {distcp_log_dir}/distcp_{tbl}_skip{job_idx}.log \\
+    {src_dir} {dst_dir}
+else
+echo "=== DEADLINE reached — skipping partition {shlex.quote(rel)} ==="
+DEADLINE_SKIPPED=$((DEADLINE_SKIPPED + 1))
+fi
+"""
+            cmd = f"""set -e
+{client_opts_export}
+{_distcp_shell_prelude(s3_opts, deadline_epoch, elapsed, metrics_timeout)}
+INCR=true
+
+echo "=== Calculating S3 metrics BEFORE distcp ==="
+S3_BEFORE=$(calculate_s3_metrics_hadoop "{s3_loc}")
+S3_FILE_COUNT_BEFORE=$(echo "$S3_BEFORE" | grep "^S3_FILE_COUNT=" | cut -d'=' -f2)
+S3_TOTAL_SIZE_BEFORE=$(echo "$S3_BEFORE" | grep "^S3_TOTAL_SIZE=" | cut -d'=' -f2)
+[ -z "$S3_FILE_COUNT_BEFORE" ] && S3_FILE_COUNT_BEFORE=0
+[ -z "$S3_TOTAL_SIZE_BEFORE" ] && S3_TOTAL_SIZE_BEFORE=0
+echo "{_S3_BEFORE_MARKER} files=$S3_FILE_COUNT_BEFORE bytes=$S3_TOTAL_SIZE_BEFORE"
+
+echo "=== Skip-existing: {skip_plan["skipped"]}/{skip_plan["source_dirs"]} director(ies) already in S3, copying {len(skip_plan["pending"])} ==="
+echo "=== Running distcp per-directory (skip-existing) ==="
+{skip_calls}
+echo "{_DISTCP_DONE_MARKER} exit=0 incremental=$INCR bytes=0 files=0 s3_files_before=$S3_FILE_COUNT_BEFORE s3_bytes_before=$S3_TOTAL_SIZE_BEFORE deadline_skipped=$DEADLINE_SKIPPED"
+
+echo "=== Calculating S3 metrics AFTER distcp ==="
+S3_AFTER=$(calculate_s3_metrics_hadoop "{s3_loc}")
+S3_FILE_COUNT_AFTER=$(echo "$S3_AFTER" | grep "^S3_FILE_COUNT=" | cut -d'=' -f2)
+S3_TOTAL_SIZE_AFTER=$(echo "$S3_AFTER" | grep "^S3_TOTAL_SIZE=" | cut -d'=' -f2)
+[ -z "$S3_FILE_COUNT_AFTER" ] && S3_FILE_COUNT_AFTER=0
+[ -z "$S3_TOTAL_SIZE_AFTER" ] && S3_TOTAL_SIZE_AFTER=0
+
+S3_FILES_TRANSFERRED=$((S3_FILE_COUNT_AFTER - S3_FILE_COUNT_BEFORE))
+S3_BYTES_TRANSFERRED=$((S3_TOTAL_SIZE_AFTER - S3_TOTAL_SIZE_BEFORE))
+
+echo "===DISTCP_METRICS_START==="
+echo "INCREMENTAL=$INCR"
+echo "BYTES_COPIED=0"
+echo "FILES_COPIED=0"
+echo "S3_FILE_COUNT_BEFORE=$S3_FILE_COUNT_BEFORE"
+echo "S3_TOTAL_SIZE_BEFORE=$S3_TOTAL_SIZE_BEFORE"
+echo "S3_FILE_COUNT_AFTER=$S3_FILE_COUNT_AFTER"
+echo "S3_TOTAL_SIZE_AFTER=$S3_TOTAL_SIZE_AFTER"
+echo "S3_FILES_TRANSFERRED=$S3_FILES_TRANSFERRED"
+echo "S3_BYTES_TRANSFERRED=$S3_BYTES_TRANSFERRED"
+echo "DEADLINE_SKIPPED_PARTITIONS=$DEADLINE_SKIPPED"
+echo "===DISTCP_METRICS_END==="
+exit 0
+"""
+        elif not (partition_filter_active and filtered_partitions):
             cmd = f"""set -e
 {client_opts_export}
 {_distcp_shell_prelude(s3_opts, deadline_epoch, elapsed, metrics_timeout)}
@@ -3804,7 +3992,7 @@ exit 0
                         f"[DistCp] Metrics block not found in output for {src_db}.{tbl} — all metrics will be 0"
                     )
                     if exit_code == -1:
-                        per_partition_copy = bool(
+                        per_partition_copy = skip_existing_jobs or bool(
                             partition_filter_active and filtered_partitions and preserve_delete
                         )
                         recovered = _recover_dropped_distcp(
