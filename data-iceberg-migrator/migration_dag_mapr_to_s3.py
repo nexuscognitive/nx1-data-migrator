@@ -743,8 +743,64 @@ def _ssh_read_timeout(call_timeout: int) -> int:
     return int(min(SSH_COMMAND_TIMEOUT, bound))
 
 
+def _s3_metrics_shell(s3_opts: str, metrics_timeout: int) -> str:
+    """calculate_s3_metrics_hadoop: file count and bytes under one S3 prefix.
+
+    `hadoop fs -count` walks the prefix once and returns both numbers; the old
+    `-ls -R` piped through wc plus a separate `-du -s` walked it twice and, on a
+    170k-file table, held the session silent long enough for it to be dropped.
+    The recursive listing stays as the fallback for clients whose -count prints
+    nothing parsable. Each walk is capped at metrics_timeout seconds; a capped or
+    failed walk reports 0 with S3_METRICS_OK=0 and a log line rather than hanging.
+    """
+    return f"""
+S3_METRICS_TIMEOUT={int(metrics_timeout)}
+if command -v timeout >/dev/null 2>&1; then
+    S3_METRICS_TIMEOUT_PREFIX="timeout -k 30s $S3_METRICS_TIMEOUT"
+else
+    S3_METRICS_TIMEOUT_PREFIX=""
+fi
+
+calculate_s3_metrics_hadoop() {{
+    local location=$1 counted rc
+    if ! hadoop fs{s3_opts} -test -d "$location" 2>/dev/null; then
+        echo "S3_FILE_COUNT=0"
+        echo "S3_TOTAL_SIZE=0"
+        echo "S3_METRICS_OK=1"
+        return
+    fi
+    counted=$($S3_METRICS_TIMEOUT_PREFIX hadoop fs{s3_opts} -count "$location" 2>/dev/null)
+    rc=$?
+    FILE_COUNT=$(printf '%s\\n' "$counted" | awk 'NF >= 4 && $2 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/ {{print $2; exit}}')
+    TOTAL_SIZE=$(printf '%s\\n' "$counted" | awk 'NF >= 4 && $2 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/ {{print $3; exit}}')
+    if [ -z "$FILE_COUNT" ] && [ "$rc" -ne 124 ]; then
+        echo "  [S3 metrics] hadoop fs -count gave no usable output for $location (rc=$rc), falling back to -ls -R" >&2
+        counted=$($S3_METRICS_TIMEOUT_PREFIX hadoop fs{s3_opts} -ls -R "$location" 2>/dev/null | awk '/^-/ {{n++; b += $5}} END {{printf "%d %.0f\\n", n, b}}'; exit ${{PIPESTATUS[0]}})
+        rc=$?
+        if [ "$rc" -ne 124 ]; then
+            FILE_COUNT=${{counted% *}}
+            TOTAL_SIZE=${{counted#* }}
+        fi
+    fi
+    if [ -z "$FILE_COUNT" ] || [ -z "$TOTAL_SIZE" ]; then
+        echo "  [S3 metrics] could not measure $location within ${{S3_METRICS_TIMEOUT}}s (rc=$rc); recording 0" >&2
+        echo "S3_FILE_COUNT=0"
+        echo "S3_TOTAL_SIZE=0"
+        echo "S3_METRICS_OK=0"
+        return
+    fi
+    echo "S3_FILE_COUNT=$FILE_COUNT"
+    echo "S3_TOTAL_SIZE=$TOTAL_SIZE"
+    echo "S3_METRICS_OK=1"
+}}
+"""
+
+
 def _distcp_shell_prelude(
-    s3_opts: str, deadline_epoch: int, elapsed_secs: float = 0.0
+    s3_opts: str,
+    deadline_epoch: int,
+    elapsed_secs: float = 0.0,
+    metrics_timeout: int = 1800,
 ) -> str:
     """Shell helpers shared by all three DistCp paths.
 
@@ -765,21 +821,7 @@ def _distcp_shell_prelude(
         _DISTCP_EXECUTION_TIMEOUT.total_seconds() - elapsed_secs - _SSH_READ_SLACK_SECONDS
     )
     return f"""
-calculate_s3_metrics_hadoop() {{
-    local location=$1
-    if ! hadoop fs{s3_opts} -test -d "$location" 2>/dev/null; then
-        echo "S3_FILE_COUNT=0"
-        echo "S3_TOTAL_SIZE=0"
-        return
-    fi
-    FILE_COUNT=$(hadoop fs{s3_opts} -ls -R "$location" 2>/dev/null | grep '^-' | wc -l)
-    TOTAL_SIZE=$(hadoop fs{s3_opts} -du -s "$location" 2>/dev/null | awk '{{print $1}}')
-    [ -z "$FILE_COUNT" ] && FILE_COUNT=0
-    [ -z "$TOTAL_SIZE" ] && TOTAL_SIZE=0
-    echo "S3_FILE_COUNT=$FILE_COUNT"
-    echo "S3_TOTAL_SIZE=$TOTAL_SIZE"
-}}
-
+{_s3_metrics_shell(s3_opts, metrics_timeout)}
 if command -v timeout >/dev/null 2>&1; then
     TIMEOUT_PREFIX="timeout -k 60s"
 else
@@ -2828,6 +2870,7 @@ def run_distcp_ssh(
         f"pool={getattr(context.get('task'), 'pool', 'unknown')}"
     )
     jvm_opts = distcp_jvm_opts(config)
+    metrics_timeout = int(config.get("distcp_s3_metrics_timeout_seconds") or 1800)
     # shlex.quote leaves a bare word like 'dynamic' untouched, so the default
     # command is byte-identical to the pre-branch hardcoded -strategy dynamic.
     strategy = shlex.quote(config["distcp_strategy"])
@@ -3226,7 +3269,7 @@ fi
                 cmd = f"""set -e
 {client_opts_export}
 
-{_distcp_shell_prelude(s3_opts, deadline_epoch, elapsed)}
+{_distcp_shell_prelude(s3_opts, deadline_epoch, elapsed, metrics_timeout)}
 INCR=false
 hadoop fs{s3_opts} -test -d {s3_loc} 2>/dev/null && INCR=true
 
@@ -3315,7 +3358,7 @@ exit 0
 
                 cmd = f"""set -e
 {client_opts_export}
-{_distcp_shell_prelude(s3_opts, deadline_epoch, elapsed)}
+{_distcp_shell_prelude(s3_opts, deadline_epoch, elapsed, metrics_timeout)}
 INCR=false
 hadoop fs{s3_opts} -test -d {s3_loc} 2>/dev/null && INCR=true
 PATHLIST="{temp_dir}/distcp_{tbl}_sources.txt"
@@ -3394,7 +3437,7 @@ exit 0
         else:
             cmd = f"""set -e
 {client_opts_export}
-{_distcp_shell_prelude(s3_opts, deadline_epoch, elapsed)}
+{_distcp_shell_prelude(s3_opts, deadline_epoch, elapsed, metrics_timeout)}
 INCR=false
 hadoop fs{s3_opts} -test -d {s3_loc} 2>/dev/null && INCR=true
 

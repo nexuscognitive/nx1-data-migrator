@@ -905,6 +905,10 @@ def get_config() -> dict:
             'migration_distcp_call_timeout_max_seconds',
             'MIGRATION_DISTCP_CALL_TIMEOUT_MAX_SECONDS', '21600'
         ),
+        'distcp_s3_metrics_timeout_seconds': _int_var(
+            'migration_s3_metrics_timeout_seconds',
+            'MIGRATION_S3_METRICS_TIMEOUT_SECONDS', '1800'
+        ),
 
         # Spark Configuration
         'spark_conn_id': _var('migration_spark_conn_id', 'MIGRATION_SPARK_CONN_ID', 'spark_default'),

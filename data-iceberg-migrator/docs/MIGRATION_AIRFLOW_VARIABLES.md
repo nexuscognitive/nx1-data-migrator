@@ -122,6 +122,7 @@ discovery that doesn't share these knobs; DAG 3 is folder-copy with no discovery
 | `migration_distcp_copy_max_concurrent` `[parse]` | `MIGRATION_DISTCP_COPY_MAX_CONCURRENT`          | `3`     | positive int                     | 1          | How many `run_distcp_ssh` batches run in parallel. Shared YARN queue cap. Also used by `flatten_and_batch` for lane-aware batch sizing. |
 | `migration_distcp_max_tables_per_batch`          | `MIGRATION_DISTCP_MAX_TABLES_PER_BATCH`         | `25`    | int                              | 1          | Cap on tables packed into one DistCp batch. |
 | `migration_distcp_call_timeout_max_seconds`      | `MIGRATION_DISTCP_CALL_TIMEOUT_MAX_SECONDS`     | `21600` | int (seconds)                    | 1          | Hard ceiling on a single `hadoop distcp` invocation (6h default). |
+| `migration_s3_metrics_timeout_seconds`           | `MIGRATION_S3_METRICS_TIMEOUT_SECONDS`          | `1800`  | int (seconds)                    | 1          | Cap on each S3 file-count/size scan before and after a DistCp (`hadoop fs -count`, falling back to `-ls -R`). A scan that hits it records 0 instead of holding the SSH session open. |
 
 ### 6b. DistCp sizing: the queue budget (DAG 1 and DAG 3)
 
