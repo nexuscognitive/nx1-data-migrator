@@ -743,6 +743,12 @@ def _ssh_read_timeout(call_timeout: int) -> int:
     return int(min(SSH_COMMAND_TIMEOUT, bound))
 
 
+_LS_FIELDS_AWK = (
+    "for (i = 3; i <= NF; i++) if ($i ~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]$/) break; "
+    "if (i > NF) next; size = $(i - 1); p = $0; for (k = 0; k <= i; k++) sub(/^[^ ]+ +/, \"\", p);"
+)
+
+
 def _s3_metrics_shell(s3_opts: str, metrics_timeout: int) -> str:
     """calculate_s3_metrics_hadoop: file count and bytes under one S3 prefix.
 
@@ -775,7 +781,7 @@ calculate_s3_metrics_hadoop() {{
     TOTAL_SIZE=$(printf '%s\\n' "$counted" | awk 'NF >= 4 && $2 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/ {{print $3; exit}}')
     if [ -z "$FILE_COUNT" ] && [ "$rc" -ne 124 ]; then
         echo "  [S3 metrics] hadoop fs -count gave no usable output for $location (rc=$rc), falling back to -ls -R" >&2
-        counted=$($S3_METRICS_TIMEOUT_PREFIX hadoop fs{s3_opts} -ls -R "$location" 2>/dev/null | awk '/^-/ {{n++; b += $5}} END {{printf "%d %.0f\\n", n, b}}'; exit ${{PIPESTATUS[0]}})
+        counted=$($S3_METRICS_TIMEOUT_PREFIX hadoop fs{s3_opts} -ls -R "$location" 2>/dev/null | awk '/^-/ {{ {_LS_FIELDS_AWK} n++; b += size }} END {{printf "%d %.0f\\n", n, b}}'; exit ${{PIPESTATUS[0]}})
         rc=$?
         if [ "$rc" -ne 124 ]; then
             FILE_COUNT=${{counted% *}}
@@ -1018,10 +1024,10 @@ def _location_path(location: str) -> str:
 def _skip_existing_precheck_shell(source_loc: str, s3_loc: str, s3_opts: str, metrics_timeout: int) -> str:
     """List source and destination once each and print files/bytes per directory that holds files."""
     awk = (
-        "awk -v tag=\"$2\" -v root=\"$3\" '/^-/ {{ p = $0; for (i = 0; i < 7; i++) sub(/^[^ ]+ +/, \"\", p); "
+        "awk -v tag=\"$2\" -v root=\"$3\" '/^-/ {{ " + _LS_FIELDS_AWK + " "
         "at = index(p, root \"/\"); if (!at) next; rel = substr(p, at + length(root) + 1); "
         "n = split(rel, a, \"/\"); d = (n > 1) ? substr(rel, 1, length(rel) - length(a[n]) - 1) : \"\"; "
-        "c[d]++; b[d] += $5 }} END {{ for (d in c) printf \"%s\\t%s\\t%d\\t%.0f\\n\", tag, d, c[d], b[d] }}'"
+        "c[d]++; b[d] += size }} END {{ for (d in c) printf \"%s\\t%s\\t%d\\t%.0f\\n\", tag, d, c[d], b[d] }}'"
     )
     return f"""
 {_s3_metrics_shell(s3_opts, metrics_timeout)}

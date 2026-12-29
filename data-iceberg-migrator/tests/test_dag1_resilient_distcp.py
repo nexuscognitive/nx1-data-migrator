@@ -76,6 +76,23 @@ class TestS3MetricsShell:
         assert values == {'S3_FILE_COUNT': '2', 'S3_TOTAL_SIZE': '350', 'S3_METRICS_OK': '1'}
         assert 'falling back to -ls -R' in err
 
+    def test_recursive_listing_fallback_reads_hadoop2_s3a_lines(self, tmp_path):
+        rc, values, _ = _metrics(
+            tmp_path,
+            """
+            case "$2" in
+              -test) exit 0 ;;
+              -count) echo "count: not supported" ;;
+              -ls)
+                echo "drwxrwxrwx   -          0 1970-01-01 00:00 s3a://b/t/d=1"
+                echo "-rw-rw-rw-   1        100 2026-12-27 10:00 s3a://b/t/d=1/a"
+                echo "-rw-rw-rw-   1        250 2026-12-27 10:00 s3a://b/t/d=1/b" ;;
+            esac
+            """,
+        )
+        assert rc == 0
+        assert values == {'S3_FILE_COUNT': '2', 'S3_TOTAL_SIZE': '350', 'S3_METRICS_OK': '1'}
+
     def test_a_hung_scan_is_cut_off_and_reported(self, tmp_path):
         rc, values, err = _metrics(
             tmp_path,
@@ -393,9 +410,16 @@ case "$op" in
         echo "-rw-r--r--   3 u g        200 2026-12-27 10:00 maprfs:///datalake/dptm/T/d=1/part 1"
         echo "-rw-r--r--   3 u g        300 2026-12-27 10:00 maprfs:///datalake/dptm/T/d=2/part-0" ;;
       s3a:*)
-        echo "-rw-rw-rw-   1 u g        100 2026-12-27 10:00 s3a://b/db/t/d=1/part-0"
-        echo "-rw-rw-rw-   1 u g        200 2026-12-27 10:00 s3a://b/db/t/d=1/part 1"
-        echo "-rw-rw-rw-   1 u g         50 2026-12-27 10:00 s3a://b/db/t/d=9/part-0" ;;
+        if [ -n "$FAKE_S3_NO_OWNER" ]; then
+          echo "drwxrwxrwx   -          0 1970-01-01 00:00 s3a://b/db/t/d=1"
+          echo "-rw-rw-rw-   1        100 2026-12-27 10:00 s3a://b/db/t/d=1/part-0"
+          echo "-rw-rw-rw-   1        200 2026-12-27 10:00 s3a://b/db/t/d=1/part 1"
+          echo "-rw-rw-rw-   1         50 2026-12-27 10:00 s3a://b/db/t/d=9/part-0"
+        else
+          echo "-rw-rw-rw-   1 u g        100 2026-12-27 10:00 s3a://b/db/t/d=1/part-0"
+          echo "-rw-rw-rw-   1 u g        200 2026-12-27 10:00 s3a://b/db/t/d=1/part 1"
+          echo "-rw-rw-rw-   1 u g         50 2026-12-27 10:00 s3a://b/db/t/d=9/part-0"
+        fi ;;
     esac ;;
 esac
 """
@@ -424,6 +448,12 @@ class TestSkipExistingPrecheckShell:
 
     def test_first_copy_has_no_plan(self, tmp_path):
         assert _precheck(tmp_path, FAKE_DEST_MISSING='1') is None
+
+    def test_hadoop2_s3a_listing_without_owner_and_group(self, tmp_path):
+        plan = _precheck(tmp_path, FAKE_S3_NO_OWNER='1')
+        assert plan['pending'] == ['d=2']
+        assert plan['skipped'] == 1
+        assert plan['extra_on_destination'] == ['d=9']
 
 
 class TestParseSkipExistingPrecheck:
