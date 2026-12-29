@@ -48,6 +48,7 @@ from migrator_utils.migrations.shared import (
     build_s3_opts,
     cluster_login,
     distcp_batching_mode,
+    distcp_container_kill_hint,
     distcp_job_size,
     distcp_jvm_opts,
     distcp_pool,
@@ -3567,6 +3568,9 @@ exit 0
                             "SSH channel closed without an exit status (session dropped or "
                             "remote process killed)\n" + failure_detail
                         )
+                    kill_hint = distcp_container_kill_hint(combined_output)
+                    if kill_hint:
+                        failure_detail = kill_hint + "\n" + failure_detail
                     logger.error(f"=== DistCp Error for {src_db}.{tbl} ===")
                     logger.error(failure_detail)
                     if exit_code == 124 or "TIMED OUT" in combined_output:

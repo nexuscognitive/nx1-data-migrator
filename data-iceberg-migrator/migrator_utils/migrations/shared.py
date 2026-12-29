@@ -1643,11 +1643,83 @@ def distcp_batching_mode(
     )
 
 
+_XMX_RE = re.compile(r'-Xmx(\d+)([kKmMgG]?)(?=\s|$)')
+_HEAP_FRACTION = 0.8
+_CONTAINER_STEP_MB = 512
+_CONTAINER_KILL_RE = re.compile(
+    r'running beyond physical memory limits\. Current usage: ([\d.]+ [KMGT]?B) of '
+    r'([\d.]+ [KMGT]?B) physical memory used'
+)
+
+
+def parse_heap_mb(java_opts: str) -> int | None:
+    """Return the last -Xmx in a JVM options string, in MB, or None when absent."""
+    matches = _XMX_RE.findall(java_opts or '')
+    if not matches:
+        return None
+    value, unit = matches[-1]
+    size = int(value)
+    unit = unit.lower()
+    if unit == 'g':
+        return size * 1024
+    if unit == 'k':
+        return max(1, math.ceil(size / 1024))
+    if unit == 'm':
+        return size
+    return max(1, math.ceil(size / (1024 * 1024)))
+
+
+def container_mb_for_heap(heap_mb: int) -> int:
+    """Smallest YARN container that holds heap_mb at the usual 80% heap share, rounded up to 512 MB."""
+    needed = math.ceil(heap_mb / _HEAP_FRACTION)
+    return math.ceil(needed / _CONTAINER_STEP_MB) * _CONTAINER_STEP_MB
+
+
+def effective_distcp_map_memory_mb(config: dict) -> str:
+    """mapreduce.map.memory.mb to send, raised to fit the -Xmx heap when it would otherwise be killed."""
+    map_memory = str(config.get('distcp_map_memory_mb') or '').strip()
+    heap_mb = parse_heap_mb(str(config.get('distcp_map_java_opts') or ''))
+    if heap_mb is None:
+        return map_memory
+    try:
+        configured = int(map_memory) if map_memory else None
+    except ValueError:
+        configured = None
+    if configured is not None and configured >= heap_mb:
+        if configured < container_mb_for_heap(heap_mb):
+            logger.warning(
+                f"[DistCp] migration_distcp_map_memory_mb={configured} leaves little room above "
+                f"the -Xmx{heap_mb}m heap; mappers may be killed for exceeding the container"
+            )
+        return map_memory
+    derived = container_mb_for_heap(heap_mb)
+    logger.warning(
+        f"[DistCp] migration_distcp_map_java_opts sets -Xmx{heap_mb}m but "
+        f"migration_distcp_map_memory_mb is {map_memory or 'not set'}; YARN would kill every "
+        f"mapper that grows past its container, so using mapreduce.map.memory.mb={derived}. "
+        f"Set migration_distcp_map_memory_mb explicitly to silence this"
+    )
+    return str(derived)
+
+
+def distcp_container_kill_hint(output: str) -> str:
+    """One-line reason when DistCp mappers were killed for exceeding their YARN container, else ''."""
+    matches = _CONTAINER_KILL_RE.findall(output or '')
+    if not matches:
+        return ''
+    used, limit = matches[-1]
+    return (
+        f"Mapper container killed for exceeding its memory limit ({used} used of {limit}, "
+        f"{len(matches)} task attempt(s)). Raise migration_distcp_map_memory_mb and keep "
+        f"the -Xmx in migration_distcp_map_java_opts at about 80% of it"
+    )
+
+
 def distcp_jvm_opts(config: dict) -> str:
     """Build the leading-space-prefixed -D block that follows build_s3_opts in a DistCp command."""
     opts = ''
 
-    map_memory = str(config.get('distcp_map_memory_mb') or '').strip()
+    map_memory = effective_distcp_map_memory_mb(config)
     if map_memory:
         opts += f" -Dmapreduce.map.memory.mb={map_memory}"
 
