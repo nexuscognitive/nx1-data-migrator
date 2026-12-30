@@ -896,6 +896,16 @@ def get_config() -> dict:
                 'MIGRATION_DISTCP_PRESERVE_DELETE', 'true'
             )
         ).strip().lower() in ('1', 'true', 'yes', 'y', 'on'),
+        'distcp_skip_existing_partitions': str(
+            _var(
+                'migration_distcp_skip_existing_partitions',
+                'MIGRATION_DISTCP_SKIP_EXISTING_PARTITIONS', 'false'
+            )
+        ).strip().lower() in ('1', 'true', 'yes', 'y', 'on'),
+        'distcp_skip_existing_max_partition_jobs': _int_var(
+            'migration_distcp_skip_existing_max_partition_jobs',
+            'MIGRATION_DISTCP_SKIP_EXISTING_MAX_PARTITION_JOBS', '25'
+        ),
 
         'distcp_max_tables_per_batch': _int_var(
             'migration_distcp_max_tables_per_batch',
@@ -904,6 +914,14 @@ def get_config() -> dict:
         'distcp_call_timeout_max_seconds': _int_var(
             'migration_distcp_call_timeout_max_seconds',
             'MIGRATION_DISTCP_CALL_TIMEOUT_MAX_SECONDS', '21600'
+        ),
+        'distcp_s3_metrics_timeout_seconds': _int_var(
+            'migration_s3_metrics_timeout_seconds',
+            'MIGRATION_S3_METRICS_TIMEOUT_SECONDS', '1800'
+        ),
+        'ssh_keepalive_seconds': _int_var(
+            'migration_ssh_keepalive_seconds',
+            'MIGRATION_SSH_KEEPALIVE_SECONDS', '30'
         ),
 
         # Spark Configuration
