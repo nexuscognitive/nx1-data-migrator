@@ -548,3 +548,90 @@ class TestSkipExistingCopyPath:
         assert done['exit'] == '0'
         assert done['deadline_skipped'] == '0'
         assert 'DEADLINE_SKIPPED_PARTITIONS=0' in proc.stdout
+
+
+@pytest.mark.skipif(not _HAS_SHELL, reason='needs bash and coreutils timeout')
+class TestS3MetricsHeartbeat:
+    def _run(self, tmp_path, delay):
+        bin_dir = _fake_hadoop(
+            tmp_path,
+            f"""
+            case "$2" in
+              -test) exit 0 ;;
+              -count) sleep {delay}; echo "           1            3              250 s3a://b/t" ;;
+            esac
+            """,
+        )
+        shell = m._s3_metrics_shell('', 30, heartbeat_seconds=1)
+        proc = subprocess.run(
+            ['bash', '-c', f'set -e\n{shell}\nR=$(calculate_s3_metrics_hadoop "s3a://b/t")\necho "$R"'],
+            capture_output=True, text=True, timeout=60,
+            env={'PATH': f'{bin_dir}:/usr/bin:/bin'},
+        )
+        values = dict(line.split('=', 1) for line in proc.stdout.splitlines() if '=' in line)
+        return proc, values
+
+    def test_a_slow_count_keeps_the_session_talking(self, tmp_path):
+        proc, values = self._run(tmp_path, 2.5)
+        assert proc.returncode == 0
+        assert values == {'S3_FILE_COUNT': '3', 'S3_TOTAL_SIZE': '250', 'S3_METRICS_OK': '1'}
+        assert 'still counting s3a://b/t' in proc.stderr
+        assert 'still counting' not in proc.stdout
+
+    def test_a_fast_count_prints_no_heartbeat_and_returns_promptly(self, tmp_path):
+        proc, values = self._run(tmp_path, 0)
+        assert values['S3_FILE_COUNT'] == '3'
+        assert 'still counting' not in proc.stderr
+
+    def test_precheck_listings_are_wrapped_in_the_heartbeat(self):
+        shell = m._skip_existing_precheck_shell('maprfs:/a/t', 's3a://b/t', '', 30)
+        assert 's3_metrics_heartbeat_start maprfs:/a/t\nlist_dirs maprfs:/a/t' in shell
+        assert 's3_metrics_heartbeat_start s3a://b/t\nlist_dirs s3a://b/t' in shell
+        assert shell.count('dst_rc=$?\ns3_metrics_heartbeat_stop') == 1
+
+
+@pytest.mark.skipif(not _HAS_SHELL, reason='needs bash and coreutils timeout')
+class TestS3MetricsWithoutTimeoutCommand:
+    def _run(self, tmp_path, delay, limit):
+        bin_dir = _fake_hadoop(
+            tmp_path,
+            f"""
+            case "$2" in
+              -test) exit 0 ;;
+              -count) if [ {delay} -gt 0 ]; then exec sleep {delay}; fi; echo "           1            3              250 s3a://b/t" ;;
+            esac
+            """,
+        )
+        for tool in ('bash', 'awk', 'sleep', 'date', 'cat'):
+            (bin_dir / tool).symlink_to(shutil.which(tool))
+        shell = m._s3_metrics_shell('', limit, heartbeat_seconds=1)
+        proc = subprocess.run(
+            [shutil.which('bash'), '-c', f'set -e\n{shell}\nR=$(calculate_s3_metrics_hadoop "s3a://b/t")\necho "$R"'],
+            capture_output=True, text=True, timeout=60,
+            env={'PATH': str(bin_dir)},
+        )
+        values = dict(line.split('=', 1) for line in proc.stdout.splitlines() if '=' in line)
+        return proc, values
+
+    def test_count_is_still_capped_when_timeout_is_missing(self, tmp_path):
+        proc, values = self._run(tmp_path, 20, 1)
+        assert values == {'S3_FILE_COUNT': '0', 'S3_TOTAL_SIZE': '0', 'S3_METRICS_OK': '0'}
+        assert 'via s3_metrics_capped' in proc.stderr
+        assert 'could not measure s3a://b/t within 1s (rc=124)' in proc.stderr
+
+    def test_fast_count_works_without_timeout(self, tmp_path):
+        proc, values = self._run(tmp_path, 0, 30)
+        assert values == {'S3_FILE_COUNT': '3', 'S3_TOTAL_SIZE': '250', 'S3_METRICS_OK': '1'}
+
+
+def test_limit_line_names_the_timeout_command(tmp_path):
+    rc, values, err = _metrics(
+        tmp_path,
+        """
+        case "$2" in
+          -test) exit 0 ;;
+          -count) echo "           1            3              250 s3a://b/t" ;;
+        esac
+        """,
+    )
+    assert 'counting s3a://b/t (limit 30s via timeout, heartbeat every 60s)' in err

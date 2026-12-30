@@ -749,7 +749,7 @@ _LS_FIELDS_AWK = (
 )
 
 
-def _s3_metrics_shell(s3_opts: str, metrics_timeout: int) -> str:
+def _s3_metrics_shell(s3_opts: str, metrics_timeout: int, heartbeat_seconds: int = 60) -> str:
     """calculate_s3_metrics_hadoop: file count and bytes under one S3 prefix.
 
     `hadoop fs -count` walks the prefix once and returns both numbers; the old
@@ -758,14 +758,51 @@ def _s3_metrics_shell(s3_opts: str, metrics_timeout: int) -> str:
     The recursive listing stays as the fallback for clients whose -count prints
     nothing parsable. Each walk is capped at metrics_timeout seconds; a capped or
     failed walk reports 0 with S3_METRICS_OK=0 and a log line rather than hanging.
+    While a walk runs, a "still counting" line goes to stderr every heartbeat_seconds
+    so the SSH session is never silent; SSH keepalive packets alone do not stop an
+    edge node from closing an idle terminal session.
     """
+    heartbeat_seconds = max(1, int(heartbeat_seconds))
     return f"""
 S3_METRICS_TIMEOUT={int(metrics_timeout)}
 if command -v timeout >/dev/null 2>&1; then
     S3_METRICS_TIMEOUT_PREFIX="timeout -k 30s $S3_METRICS_TIMEOUT"
 else
-    S3_METRICS_TIMEOUT_PREFIX=""
+    S3_METRICS_TIMEOUT_PREFIX="s3_metrics_capped"
 fi
+
+s3_metrics_capped() {{
+    local pid watcher rc started
+    started=$(date +%s)
+    "$@" &
+    pid=$!
+    ( sleep "$S3_METRICS_TIMEOUT"; kill -TERM "$pid" 2>/dev/null; sleep 30; kill -KILL "$pid" 2>/dev/null ) >/dev/null 2>&1 &
+    watcher=$!
+    wait "$pid"
+    rc=$?
+    kill "$watcher" 2>/dev/null
+    wait "$watcher" 2>/dev/null
+    if [ $(( $(date +%s) - started )) -ge "$S3_METRICS_TIMEOUT" ] && [ "$rc" -ne 0 ]; then
+        rc=124
+    fi
+    return $rc
+}}
+
+s3_metrics_heartbeat_start() {{
+    local location=$1 started
+    started=$(date +%s)
+    ( trap 'kill $sp 2>/dev/null; exit 0' TERM
+      while :; do sleep {heartbeat_seconds} & sp=$!; wait $sp; echo "  [S3 metrics] still counting $location ($(( $(date +%s) - started ))s)"; done ) >&2 &
+    S3_METRICS_HB_PID=$!
+}}
+
+s3_metrics_heartbeat_stop() {{
+    if [ -n "$S3_METRICS_HB_PID" ]; then
+        kill "$S3_METRICS_HB_PID" 2>/dev/null
+        wait "$S3_METRICS_HB_PID" 2>/dev/null
+        S3_METRICS_HB_PID=""
+    fi
+}}
 
 calculate_s3_metrics_hadoop() {{
     local location=$1 counted rc
@@ -775,6 +812,8 @@ calculate_s3_metrics_hadoop() {{
         echo "S3_METRICS_OK=1"
         return
     fi
+    echo "  [S3 metrics] counting $location (limit ${{S3_METRICS_TIMEOUT}}s via ${{S3_METRICS_TIMEOUT_PREFIX%% *}}, heartbeat every {heartbeat_seconds}s)" >&2
+    s3_metrics_heartbeat_start "$location"
     counted=$($S3_METRICS_TIMEOUT_PREFIX hadoop fs{s3_opts} -count "$location" 2>/dev/null)
     rc=$?
     FILE_COUNT=$(printf '%s\\n' "$counted" | awk 'NF >= 4 && $2 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/ {{print $2; exit}}')
@@ -788,6 +827,7 @@ calculate_s3_metrics_hadoop() {{
             TOTAL_SIZE=${{counted#* }}
         fi
     fi
+    s3_metrics_heartbeat_stop
     if [ -z "$FILE_COUNT" ] || [ -z "$TOTAL_SIZE" ]; then
         echo "  [S3 metrics] could not measure $location within ${{S3_METRICS_TIMEOUT}}s (rc=$rc); recording 0" >&2
         echo "S3_FILE_COUNT=0"
@@ -1040,10 +1080,14 @@ if ! hadoop fs{s3_opts} -test -d {shlex.quote(s3_loc)} 2>/dev/null; then
     exit 0
 fi
 set +e
+s3_metrics_heartbeat_start {shlex.quote(source_loc)}
 list_dirs {shlex.quote(source_loc)} SRC {shlex.quote(_location_path(source_loc))} ""
 src_rc=$?
+s3_metrics_heartbeat_stop
+s3_metrics_heartbeat_start {shlex.quote(s3_loc)}
 list_dirs {shlex.quote(s3_loc)} DST {shlex.quote(_location_path(s3_loc))} {shlex.quote(s3_opts)}
 dst_rc=$?
+s3_metrics_heartbeat_stop
 echo "PRECHECK_DONE src_rc=$src_rc dst_rc=$dst_rc"
 """
 
